@@ -1,0 +1,25 @@
+# SwiftPM & Xcode build outputs
+/.build/
+/build/
+/Packages/
+DerivedData/
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+.swiftpm/
+
+# App bundles & archives
+*.app
+*.dmg
+*.pkg
+*.zip
+
+# macOS system files
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Local environment / secrets
+.env
+.env.*
