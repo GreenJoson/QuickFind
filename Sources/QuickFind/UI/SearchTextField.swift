@@ -9,6 +9,7 @@ struct SearchTextField: NSViewRepresentable {
     var focusToken: Int
     var onMoveUp: () -> Void
     var onMoveDown: () -> Void
+    var onTabComplete: () -> Bool
     var onSubmit: (_ commandPressed: Bool) -> Void
     var onEscape: () -> Void
     var onCopyPath: () -> Void
@@ -92,6 +93,8 @@ struct SearchTextField: NSViewRepresentable {
         // Never overwrite string while Chinese/CJK IME is actively composing marked text!
         if !textView.hasMarkedText() && textView.string != text {
             textView.string = text
+            let len = (textView.string as NSString).length
+            textView.setSelectedRange(NSRange(location: len, length: 0))
             textView.needsDisplay = true
             context.coordinator.recalculateHeight()
         }
@@ -156,23 +159,33 @@ struct SearchTextField: NSViewRepresentable {
             }
 
             let flags = NSApp.currentEvent?.modifierFlags.intersection(.deviceIndependentFlagsMask) ?? []
-            let hasMultipleLines = textView.string.contains("\n") || parent.measuredHeight > 48
+            let hasExplicitNewlines = textView.string.contains("\n")
+            let navigateTextLines = parent.isMultilineMode
+                ? (hasExplicitNewlines || parent.measuredHeight > 48)
+                : (hasExplicitNewlines && !DirectPathResolver.isDirectPathQuery(textView.string))
 
             switch commandSelector {
             case #selector(NSResponder.moveUp(_:)):
-                // In multiline/translation mode with wrapped text, let Up/Down move cursor across text lines
-                if parent.isMultilineMode || hasMultipleLines {
+                // In translation mode (or explicit multi-line text), let Up/Down move cursor across text lines;
+                // in file search mode, soft-wrapped long paths still let Up/Down navigate the results list!
+                if navigateTextLines {
                     return false
                 }
                 parent.onMoveUp()
                 return true
 
             case #selector(NSResponder.moveDown(_:)):
-                if parent.isMultilineMode || hasMultipleLines {
+                if navigateTextLines {
                     return false
                 }
                 parent.onMoveDown()
                 return true
+
+            case #selector(NSResponder.insertTab(_:)):
+                if parent.onTabComplete() {
+                    return true
+                }
+                return false
 
             case #selector(NSResponder.insertNewline(_:)),
                  #selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)):

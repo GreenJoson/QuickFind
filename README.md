@@ -31,6 +31,7 @@ Windows users have long loved **Everything** for its sub-millisecond filename se
   - **Auto-Detected Regex**: `^README`, `\.swift$`, `^(foo|bar)`, `\d+` (or press `⌘R` for full regex mode)
   - **Exclusions**: `config !backup`
   - **Path & Type Filters**: `Projects/ build`, `dir:`, `file:`, `ext:md,json`
+  - **Direct Path Navigation (`Go to Folder`)**: Paste or type any path (`/private/tmp/...`, `/etc/hosts`, `~/Library/...`, or `file:///...`)—even outside indexed folders—to open it directly, browse directory contents, press `Tab` to drill down, or automatically jump to the nearest existing parent folder if a temp file was cleaned up.
 
 ### 2. 1-Step Multi-Engine Translation (`⌥ + T`)
 - Summon directly into an **auto-expanding, scrollable multi-line text box** (`⌥ + T` or `Left ⌥ × 2`), or type `fy <text>` / `t <text>` directly in search.
