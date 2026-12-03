@@ -190,11 +190,12 @@ struct SearchView: View {
                 measuredHeight: $measuredInputHeight,
                 placeholder: viewModel.isEffectivelyTranslating
                     ? "输入或粘贴单词、长句、整篇多段文章（自动换行、超出可上下滚动，⇧+↵ 换行）…"
-                    : "搜文件名（*.txt / ^前缀），或输入 fy + 句子/长文 即时翻译…",
+                    : "搜文件名（*.txt / ^前缀）、粘贴任意路径（/private/tmp/… 直达），或输入 fy 翻译…",
                 isMultilineMode: viewModel.isEffectivelyTranslating,
                 focusToken: focusToken,
                 onMoveUp: { viewModel.moveSelection(delta: -1) },
                 onMoveDown: { viewModel.moveSelection(delta: 1) },
+                onTabComplete: { viewModel.autocompleteSelectedPath() },
                 onSubmit: { cmdPressed in
                     if viewModel.isEffectivelyTranslating {
                         viewModel.copyPrimaryTranslation()
@@ -348,7 +349,26 @@ struct SearchView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
-            resultsList(viewModel.matches)
+            VStack(spacing: 0) {
+                if let notice = viewModel.noticeMessage, !notice.isEmpty {
+                    HStack(spacing: 6) {
+                        Image(systemName: notice.contains("不存在") ? "folder.badge.questionmark" : "arrow.turn.down.right")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(notice.contains("不存在") ? Color.orange : Color.accentColor)
+                        Text(notice)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(notice.contains("不存在") ? Color.orange : Color.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer()
+                    }
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 6)
+                    .background(Color.primary.opacity(0.03))
+                    Divider().opacity(0.45)
+                }
+                resultsList(viewModel.matches)
+            }
         }
     }
 
@@ -385,7 +405,7 @@ struct SearchView: View {
                 SyntaxTipRow(example: "^README", desc: "正则匹配以 README 开头")
                 SyntaxTipRow(example: "\\.json$", desc: "正则匹配以 .json 结尾")
                 SyntaxTipRow(example: "foo bar !old", desc: "多关键词 AND，! 排除词")
-                SyntaxTipRow(example: "Projects/ config", desc: "带 / 自动按完整路径过滤")
+                SyntaxTipRow(example: "/private/tmp/…", desc: "输入任意路径或 ~/… 直接打开（未索引目录也可直达）")
                 SyntaxTipRow(example: "fy 你好世界", desc: "前缀 fy / t / 翻译 即时多引擎翻译")
                 SyntaxTipRow(example: "⌘D / 点右上「清」", desc: "磁盘缓存清理 & 软件连根卸载 & 大文件雷达")
             }

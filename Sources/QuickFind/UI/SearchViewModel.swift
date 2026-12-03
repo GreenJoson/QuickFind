@@ -20,6 +20,7 @@ public final class SearchViewModel: ObservableObject {
     @Published public private(set) var totalMatches: Int = 0
     @Published public private(set) var elapsedMs: Double = 0
     @Published public private(set) var errorMessage: String?
+    @Published public private(set) var noticeMessage: String?
     @Published public var selectedIndex: Int = 0
 
     // Index Stats
@@ -239,6 +240,7 @@ public final class SearchViewModel: ObservableObject {
             totalMatches = 0
             elapsedMs = 0
             errorMessage = nil
+            noticeMessage = nil
             selectedIndex = 0
             return
         }
@@ -253,6 +255,7 @@ public final class SearchViewModel: ObservableObject {
                 self.totalMatches = outcome.totalMatches
                 self.elapsedMs = outcome.elapsedMs
                 self.errorMessage = outcome.errorMessage
+                self.noticeMessage = outcome.noticeMessage
                 if self.matches.isEmpty {
                     self.selectedIndex = 0
                 } else if self.selectedIndex >= self.matches.count {
@@ -260,6 +263,24 @@ public final class SearchViewModel: ObservableObject {
                 }
             }
         }
+    }
+
+    /// Completes the search box to the currently selected path when pressing Tab in direct-path mode.
+    public func autocompleteSelectedPath() -> Bool {
+        guard !isEffectivelyTranslating,
+              DirectPathResolver.isDirectPathQuery(query),
+              let entry = selectedEntry else {
+            return false
+        }
+        let completed = entry.isDirectory
+            ? (entry.path == "/" ? "/" : entry.path + "/")
+            : entry.path
+        if query != completed {
+            query = completed
+            selectedIndex = 0
+            return true
+        }
+        return false
     }
 
     /// Instantly verify currently displayed matches when the window re-appears (<0.2ms),

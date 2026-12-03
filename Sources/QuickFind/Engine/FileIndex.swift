@@ -299,9 +299,14 @@ public final class FileIndex: @unchecked Sendable {
 
         searchQueue.async { [weak self] in
             let start = CFAbsoluteTimeGetCurrent()
+
+            // Direct filesystem path resolution (`/private/tmp/...`, `~/...`, `file:///...`)
+            // Works immediately for ANY path on disk even outside indexed roots!
+            let directResolution = DirectPathResolver.resolve(rawQuery: query, options: options, limit: limit)
+
             do {
                 let compiled = try CompiledQuery.compile(rawQuery: query, options: options)
-                if compiled.isEmpty {
+                if compiled.isEmpty && directResolution == nil {
                     completion(.empty)
                     return
                 }
@@ -378,36 +383,51 @@ public final class FileIndex: @unchecked Sendable {
                     return lhs.entry.path.count < rhs.entry.path.count
                 }
 
-                // Real-time lstat on only the top displayed results (<0.5ms):
+                // Real-time stat/lstat on only the top displayed results (<0.5ms):
                 // 1) Guarantees deleted "ghost" files NEVER appear
                 // 2) Hydrates live file size & modification date without slowing down full-disk scanning!
                 var verifiedMatches: [SearchMatch] = []
-                verifiedMatches.reserveCapacity(min(topMatches.count, limit))
+                verifiedMatches.reserveCapacity(min((directResolution?.matches.count ?? 0) + topMatches.count, limit))
+                var seenPaths: Set<String> = []
+
+                if let directMatches = directResolution?.matches {
+                    for dm in directMatches {
+                        if seenPaths.insert(dm.entry.path).inserted {
+                            verifiedMatches.append(dm)
+                            if verifiedMatches.count >= limit { break }
+                        }
+                    }
+                }
+
                 var stalePaths: [String] = []
 
-                for match in topMatches {
-                    var st = stat()
-                    if lstat(match.entry.path, &st) == 0 {
-                        let isDir = (st.st_mode & S_IFMT) == S_IFDIR
-                        let hydrated = FileEntry(
-                            path: match.entry.path,
-                            name: match.entry.name,
-                            parentPath: match.entry.parentPath,
-                            isDirectory: isDir,
-                            size: isDir ? 0 : Int64(st.st_size),
-                            modifiedAt: TimeInterval(st.st_mtimespec.tv_sec)
-                        )
-                        verifiedMatches.append(SearchMatch(
-                            entry: hydrated,
-                            score: match.score,
-                            highlightRanges: match.highlightRanges
-                        ))
-                        if verifiedMatches.count >= limit {
-                            break
+                if verifiedMatches.count < limit {
+                    for match in topMatches {
+                        if seenPaths.contains(match.entry.path) { continue }
+                        var st = stat()
+                        if stat(match.entry.path, &st) == 0 || lstat(match.entry.path, &st) == 0 {
+                            seenPaths.insert(match.entry.path)
+                            let isDir = (st.st_mode & S_IFMT) == S_IFDIR
+                            let hydrated = FileEntry(
+                                path: match.entry.path,
+                                name: match.entry.name,
+                                parentPath: match.entry.parentPath,
+                                isDirectory: isDir,
+                                size: isDir ? 0 : Int64(st.st_size),
+                                modifiedAt: TimeInterval(st.st_mtimespec.tv_sec)
+                            )
+                            verifiedMatches.append(SearchMatch(
+                                entry: hydrated,
+                                score: match.score,
+                                highlightRanges: match.highlightRanges
+                            ))
+                            if verifiedMatches.count >= limit {
+                                break
+                            }
+                        } else {
+                            stalePaths.append(match.entry.path)
+                            totalMatches = max(0, totalMatches - 1)
                         }
-                    } else {
-                        stalePaths.append(match.entry.path)
-                        totalMatches = max(0, totalMatches - 1)
                     }
                 }
 
@@ -415,21 +435,33 @@ public final class FileIndex: @unchecked Sendable {
                     self?.pruneMissingPaths(stalePaths)
                 }
 
+                let combinedTotal = max(verifiedMatches.count, totalMatches + (directResolution?.matches.count ?? 0))
                 let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
                 completion(SearchOutcome(
                     matches: verifiedMatches,
-                    totalMatches: totalMatches,
+                    totalMatches: directResolution != nil ? verifiedMatches.count : combinedTotal,
                     elapsedMs: elapsedMs,
-                    errorMessage: nil
+                    errorMessage: nil,
+                    noticeMessage: directResolution?.noticeMessage
                 ))
             } catch {
                 let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
-                completion(SearchOutcome(
-                    matches: [],
-                    totalMatches: 0,
-                    elapsedMs: elapsedMs,
-                    errorMessage: "正则语法未完成：\(error.localizedDescription)"
-                ))
+                if let direct = directResolution, !direct.matches.isEmpty {
+                    completion(SearchOutcome(
+                        matches: direct.matches,
+                        totalMatches: direct.matches.count,
+                        elapsedMs: elapsedMs,
+                        errorMessage: nil,
+                        noticeMessage: direct.noticeMessage
+                    ))
+                } else {
+                    completion(SearchOutcome(
+                        matches: [],
+                        totalMatches: 0,
+                        elapsedMs: elapsedMs,
+                        errorMessage: "正则语法未完成：\(error.localizedDescription)"
+                    ))
+                }
             }
         }
     }

@@ -115,6 +115,21 @@ public struct SearchOutcome: Sendable {
     public let totalMatches: Int
     public let elapsedMs: Double
     public let errorMessage: String?
+    public let noticeMessage: String?
 
-    public static let empty = SearchOutcome(matches: [], totalMatches: 0, elapsedMs: 0, errorMessage: nil)
+    public init(
+        matches: [SearchMatch],
+        totalMatches: Int,
+        elapsedMs: Double,
+        errorMessage: String? = nil,
+        noticeMessage: String? = nil
+    ) {
+        self.matches = matches
+        self.totalMatches = totalMatches
+        self.elapsedMs = elapsedMs
+        self.errorMessage = errorMessage
+        self.noticeMessage = noticeMessage
+    }
+
+    public static let empty = SearchOutcome(matches: [], totalMatches: 0, elapsedMs: 0, errorMessage: nil, noticeMessage: nil)
 }
