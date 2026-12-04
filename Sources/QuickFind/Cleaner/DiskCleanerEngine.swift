@@ -7,6 +7,38 @@ public final class DiskCleanerEngine: @unchecked Sendable {
 
     private let home = FileManager.default.homeDirectoryForCurrentUser.path
 
+    /// Zero-prompt check for macOS Full Disk Access (`Privacy_AllFiles`).
+    /// Reading TCC.db only succeeds with Full Disk Access and NEVER triggers a TCC permission dialog.
+    public static func hasFullDiskAccess() -> Bool {
+        if access("/Library/Application Support/com.apple.TCC/TCC.db", R_OK) == 0 {
+            return true
+        }
+        let userTCC = FileManager.default.homeDirectoryForCurrentUser.path + "/Library/Application Support/com.apple.TCC/TCC.db"
+        return access(userTCC, R_OK) == 0
+    }
+
+    @MainActor
+    public static func openFullDiskAccessSettings() {
+        if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func isTCCPopupPronePath(_ path: String) -> Bool {
+        let containers = home + "/Library/Containers"
+        let groupContainers = home + "/Library/Group Containers"
+        let trash = home + "/.Trash"
+        let safari = home + "/Library/Safari"
+        let mail = home + "/Library/Mail"
+        let messages = home + "/Library/Messages"
+        return path == containers || path.hasPrefix(containers + "/")
+            || path == groupContainers || path.hasPrefix(groupContainers + "/")
+            || path == trash || path.hasPrefix(trash + "/")
+            || path == safari || path.hasPrefix(safari + "/")
+            || path == mail || path.hasPrefix(mail + "/")
+            || path == messages || path.hasPrefix(messages + "/")
+    }
+
     private struct RuleSpec {
         let id: String
         let category: CleanCategory
@@ -21,6 +53,7 @@ public final class DiskCleanerEngine: @unchecked Sendable {
     // MARK: - 1. Smart Junk & App Cache Scanner
 
     public func scanJunkRules(onProgress: (@Sendable (String) -> Void)? = nil) -> [CleanRuleItem] {
+        let hasFDA = Self.hasFullDiskAccess()
         let specs = buildRuleSpecs()
         let coveredPathsLock = NSLock()
         var coveredCacheTopFolders: Set<String> = []
@@ -36,8 +69,13 @@ public final class DiskCleanerEngine: @unchecked Sendable {
             var totalBytes: Int64 = 0
 
             for rel in spec.relativePaths {
-                let expanded = expandSimpleGlob(home + "/" + rel)
+                let rawFull = home + "/" + rel
+                if !hasFDA && isTCCPopupPronePath(rawFull) {
+                    continue
+                }
+                let expanded = expandSimpleGlob(rawFull)
                 for p in expanded {
+                    if !hasFDA && isTCCPopupPronePath(p) { continue }
                     guard FileManager.default.fileExists(atPath: p) else { continue }
                     let sz = Self.allocatedSize(ofPath: p)
                     if sz > 0 {
@@ -502,6 +540,7 @@ public final class DiskCleanerEngine: @unchecked Sendable {
             AppResidualItem(path: appPath, kindLabel: "应用程序本体 (.app)", sizeBytes: appSize, isAppBundle: true, isSelected: true)
         ]
 
+        let hasFDA = Self.hasFullDiskAccess()
         let lib = home + "/Library"
         let cleanAppName = appName.trimmingCharacters(in: .whitespacesAndNewlines)
 
@@ -510,13 +549,15 @@ public final class DiskCleanerEngine: @unchecked Sendable {
             ("\(lib)/Application Support/\(bundleId)", "应用支持数据"),
             ("\(lib)/Caches/\(bundleId)", "缓存目录"),
             ("\(lib)/Preferences/\(bundleId).plist", "偏好设置 (.plist)"),
-            ("\(lib)/Containers/\(bundleId)", "沙盒容器 (Container)"),
             ("\(lib)/Saved Application State/\(bundleId).savedState", "窗口保存状态"),
             ("\(lib)/HTTPStorages/\(bundleId)", "网络存储缓存"),
             ("\(lib)/WebKit/\(bundleId)", "WebKit 缓存"),
             ("\(lib)/Cookies/\(bundleId).binarycookies", "Cookies"),
             ("\(lib)/Logs/\(bundleId)", "运行日志")
         ]
+        if hasFDA {
+            candidates.append(("\(lib)/Containers/\(bundleId)", "沙盒容器 (Container)"))
+        }
 
         if cleanAppName.count >= 3 {
             candidates.append(("\(lib)/Application Support/\(cleanAppName)", "应用支持数据"))
@@ -525,10 +566,12 @@ public final class DiskCleanerEngine: @unchecked Sendable {
         }
 
         // Prefix/group matches in Group Containers & LaunchAgents & Preferences/ByHost
-        let groupDir = "\(lib)/Group Containers"
-        if let groups = try? FileManager.default.contentsOfDirectory(atPath: groupDir) {
-            for g in groups where g.localizedCaseInsensitiveContains(bundleId) {
-                candidates.append(("\(groupDir)/\(g)", "共享组容器 (Group Container)"))
+        if hasFDA {
+            let groupDir = "\(lib)/Group Containers"
+            if let groups = try? FileManager.default.contentsOfDirectory(atPath: groupDir) {
+                for g in groups where g.localizedCaseInsensitiveContains(bundleId) {
+                    candidates.append(("\(groupDir)/\(g)", "共享组容器 (Group Container)"))
+                }
             }
         }
 
@@ -560,14 +603,17 @@ public final class DiskCleanerEngine: @unchecked Sendable {
 
     /// Finds leftover Containers / Caches / Saved States belonging to apps that were ALREADY deleted from /Applications!
     public func scanOrphanResiduals(installedBundleIds: Set<String>) -> [OrphanResidualGroup] {
+        let hasFDA = Self.hasFullDiskAccess()
         let lowerInstalled = Set(installedBundleIds.map { $0.lowercased() })
         let lib = home + "/Library"
-        let scanDirs: [(String, String, String)] = [
-            ("\(lib)/Containers", "孤儿沙盒容器", ""),
+        var scanDirs: [(String, String, String)] = [
             ("\(lib)/Saved Application State", "孤儿窗口状态", ".savedState"),
             ("\(lib)/HTTPStorages", "孤儿网络缓存", ""),
             ("\(lib)/Caches", "孤儿缓存目录", "")
         ]
+        if hasFDA {
+            scanDirs.insert(("\(lib)/Containers", "孤儿沙盒容器", ""), at: 0)
+        }
 
         var grouped: [String: [AppResidualItem]] = [:]
 

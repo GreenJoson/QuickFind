@@ -11,6 +11,9 @@ struct CleanerWindowView: View {
     var body: some View {
         VStack(spacing: 0) {
             topDiskBanner
+            if !viewModel.hasFullDiskAccess {
+                fullDiskAccessBanner
+            }
             Divider()
             tabSelectorBar
             Divider()
@@ -35,6 +38,40 @@ struct CleanerWindowView: View {
     }
 
     // MARK: - Top Disk Usage Banner
+
+    private var fullDiskAccessBanner: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "lock.shield.fill")
+                .font(.system(size: 16))
+                .foregroundStyle(.orange)
+
+            VStack(alignment: .leading, spacing: 2) {
+                Text("未开启「完全磁盘访问权限」· 当前已自动跳过沙盒容器与废纸篓以避免反复弹窗")
+                    .font(.system(size: 12, weight: .semibold))
+                Text("只需在系统设置中勾选一次 QuickFind，即可深度扫描微信/应用沙盒/孤儿残留，且永久不再弹出“允许访问”提示。")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            Button("一键去开启") {
+                viewModel.openFullDiskAccessSettings()
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(.orange)
+            .controlSize(.small)
+
+            Button("已开启，重新扫描") {
+                viewModel.recheckFullDiskAccessAndRescan()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Color.orange.opacity(0.11))
+    }
 
     private var topDiskBanner: some View {
         HStack(spacing: 16) {
