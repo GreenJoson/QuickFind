@@ -136,9 +136,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.0.0</string>
+    <string>2.1.0</string>
     <key>CFBundleVersion</key>
-    <string>2</string>
+    <string>3</string>
     <key>LSMinimumSystemVersion</key>
     <string>14.0</string>
     <key>LSUIElement</key>
@@ -149,6 +149,34 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
     <string>QuickFind 需要屏幕录制权限以支持局部截图、全屏截图与桌面录屏。</string>
     <key>NSMicrophoneUsageDescription</key>
     <string>QuickFind 需要麦克风权限以便在桌面录屏时同步录制人声解说。</string>
+    <key>CFBundleDocumentTypes</key>
+    <array>
+        <dict>
+            <key>CFBundleTypeName</key>
+            <string>QuickFind Supported Images</string>
+            <key>CFBundleTypeRole</key>
+            <string>Viewer</string>
+            <key>LSHandlerRank</key>
+            <string>Alternate</string>
+            <key>LSItemContentTypes</key>
+            <array>
+                <string>public.png</string>
+                <string>public.jpeg</string>
+                <string>org.webmproject.webp</string>
+                <string>com.adobe.photoshop-image</string>
+                <string>public.heic</string>
+                <string>public.heif</string>
+                <string>com.compuserve.gif</string>
+                <string>public.tiff</string>
+                <string>com.microsoft.bmp</string>
+                <string>com.microsoft.ico</string>
+                <string>public.svg-image</string>
+                <string>public.avif</string>
+                <string>public.jpeg-xl</string>
+                <string>public.image</string>
+            </array>
+        </dict>
+    </array>
 </dict>
 </plist>
 PLIST

@@ -11,9 +11,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var fileIndex: FileIndex!
     private var workspaceState: WorkspaceState!
     private var searchViewModel: SearchViewModel!
+    private var imageViewerViewModel: ImageViewerViewModel!
     private var captureViewModel: CaptureViewModel!
     private var recorderViewModel: RecorderViewModel!
     private var cleanerViewModel: CleanerViewModel!
+    private var pendingExternalOpenURLs: [URL] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -23,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         fileIndex = FileIndex(config: settings.snapshotConfig())
         workspaceState = WorkspaceState()
         searchViewModel = SearchViewModel(fileIndex: fileIndex, settings: settings)
+        imageViewerViewModel = ImageViewerViewModel(settings: settings)
         captureViewModel = CaptureViewModel(settings: settings)
         recorderViewModel = RecorderViewModel(settings: settings)
         cleanerViewModel = CleanerViewModel(fileIndex: fileIndex)
@@ -34,8 +37,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         fileIndex.start(autoReindexMinutes: settings.autoReindexMinutes)
 
-        // Present main workspace on launch for immediate feedback
-        presentTab(.search)
+        if !pendingExternalOpenURLs.isEmpty {
+            let urls = pendingExternalOpenURLs
+            pendingExternalOpenURLs.removeAll()
+            handleExternalOpenURLs(urls)
+        } else {
+            presentTab(.search)
+        }
+    }
+
+    func application(_ sender: NSApplication, open urls: [URL]) {
+        if imageViewerViewModel == nil {
+            pendingExternalOpenURLs.append(contentsOf: urls)
+            return
+        }
+        handleExternalOpenURLs(urls)
+    }
+
+    private func handleExternalOpenURLs(_ urls: [URL]) {
+        if let firstImage = urls.first(where: { ImageViewerService.isSupportedImageURL($0) }) ?? urls.first {
+            imageViewerViewModel.openURL(firstImage)
+            presentTab(.viewer)
+        }
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -70,6 +93,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         workspaceState.onRequestHideWindow = { [weak self] in
             self?.mainPanel?.dismissPanel(restorePreviousApp: true)
         }
+        workspaceState.onRequestMinimizeWindow = { [weak self] in
+            self?.mainPanel?.minimizeOrShrink()
+        }
+        workspaceState.onRequestZoomWindow = { [weak self] in
+            self?.mainPanel?.toggleZoomWorkspace()
+        }
 
         searchViewModel.onRequestDismiss = { [weak self] in
             self?.mainPanel?.dismissPanel(restorePreviousApp: true)
@@ -83,12 +112,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         searchViewModel.onRequestQuickLook = { [weak self] url in
             self?.mainPanel?.toggleQuickLook(for: url)
         }
+        searchViewModel.onRequestOpenInImageViewer = { [weak self] url in
+            self?.imageViewerViewModel.openURL(url)
+            self?.presentTab(.viewer)
+        }
         searchViewModel.onTranslationModeChanged = { [weak self] isTranslating in
             guard let self = self else { return }
             let target: WorkspaceTab = isTranslating ? .translate : .search
             if self.workspaceState.activeTab != target {
                 self.workspaceState.activeTab = target
             }
+        }
+
+        imageViewerViewModel.onSendToAnnotationStudio = { [weak self] cgImage, title in
+            self?.captureViewModel.loadImageForAnnotation(cgImage, title: title)
+            self?.presentTab(.capture)
+        }
+        imageViewerViewModel.onStartRegionCapture = { [weak self] in
+            self?.captureViewModel.startRegionCapture()
         }
 
         captureViewModel.onHideMainWindowForCapture = { [weak self] in
@@ -149,6 +190,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let rootView = MainWorkspaceView(
             workspace: workspaceState,
             searchViewModel: searchViewModel,
+            imageViewerViewModel: imageViewerViewModel,
             captureViewModel: captureViewModel,
             recorderViewModel: recorderViewModel,
             cleanerViewModel: cleanerViewModel,
@@ -265,7 +307,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(.separator())
         }
 
-        let showMainItem = NSMenuItem(title: "显示主界面", action: #selector(menuShowMainWorkspace), keyEquivalent: "")
+        let showMainItem = NSMenuItem(title: "显示主界面 (QuickFind \(AppBrandInfo.versionDisplay))", action: #selector(menuShowMainWorkspace), keyEquivalent: "")
         showMainItem.target = self
         menu.addItem(showMainItem)
         menu.addItem(.separator())
@@ -279,6 +321,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let openTrItem = NSMenuItem(title: trTitle, action: #selector(menuOpenTranslate), keyEquivalent: "")
         openTrItem.target = self
         menu.addItem(openTrItem)
+
+        let viewerItem = NSMenuItem(title: "看图预览 (支持 PSD / WebP / 滚轮切图)", action: #selector(menuOpenImageViewer), keyEquivalent: "")
+        viewerItem.target = self
+        menu.addItem(viewerItem)
 
         menu.addItem(.separator())
 
@@ -397,6 +443,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func menuShowMainWorkspace() { presentTab(workspaceState.activeTab) }
     @objc private func menuOpenSearch() { presentTab(.search) }
     @objc private func menuOpenTranslate() { presentTab(.translate) }
+    @objc private func menuOpenImageViewer() { presentTab(.viewer) }
     @objc private func menuRegionCapture() { captureViewModel.startRegionCapture() }
     @objc private func menuFullCapture() { captureViewModel.startFullscreenCapture() }
     @objc private func menuDelayedRegionCapture() { captureViewModel.startRegionCapture(delaySeconds: 3) }

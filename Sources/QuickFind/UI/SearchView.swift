@@ -428,6 +428,11 @@ struct SearchView: View {
                         }
                         .contextMenu {
                             Button("打开") { viewModel.open(item.entry) }
+                            if ImageViewerService.isSupportedImageURL(URL(fileURLWithPath: item.entry.path)) {
+                                Button("在 QuickFind 看图器中打开") {
+                                    viewModel.openInImageViewer(item.entry)
+                                }
+                            }
                             Button("在 Finder 中显示") { viewModel.revealInFinder(item.entry) }
                             Button("快速预览 (Quick Look)") {
                                 viewModel.selectedIndex = idx

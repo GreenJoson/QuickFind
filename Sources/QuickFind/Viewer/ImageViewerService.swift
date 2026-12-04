@@ -1,0 +1,332 @@
+import AppKit
+import CoreGraphics
+import CoreImage
+import Foundation
+import ImageIO
+import QuickLookThumbnailing
+
+public struct ImageColorAdjustment: Equatable, Sendable {
+    /// -0.5 ... +0.5 (default 0)
+    public var brightness: Double = 0
+    /// 0.5 ... 1.8 (default 1.0)
+    public var contrast: Double = 1.0
+    /// 0.0 ... 2.0 (default 1.0)
+    public var saturation: Double = 1.0
+    /// -2.0 ... +2.0 EV (default 0)
+    public var exposure: Double = 0
+    /// -1.0 (cool) ... +1.0 (warm) (default 0)
+    public var warmth: Double = 0
+    /// 0, 90, 180, 270 clockwise
+    public var rotationDegrees: Int = 0
+    public var flipHorizontal: Bool = false
+    public var flipVertical: Bool = false
+
+    public init(
+        brightness: Double = 0,
+        contrast: Double = 1.0,
+        saturation: Double = 1.0,
+        exposure: Double = 0,
+        warmth: Double = 0,
+        rotationDegrees: Int = 0,
+        flipHorizontal: Bool = false,
+        flipVertical: Bool = false
+    ) {
+        self.brightness = brightness
+        self.contrast = contrast
+        self.saturation = saturation
+        self.exposure = exposure
+        self.warmth = warmth
+        self.rotationDegrees = rotationDegrees
+        self.flipHorizontal = flipHorizontal
+        self.flipVertical = flipVertical
+    }
+
+    public var isIdentity: Bool {
+        abs(brightness) < 0.001
+            && abs(contrast - 1.0) < 0.001
+            && abs(saturation - 1.0) < 0.001
+            && abs(exposure) < 0.001
+            && abs(warmth) < 0.001
+            && (rotationDegrees % 360 == 0)
+            && !flipHorizontal
+            && !flipVertical
+    }
+}
+
+public struct ViewedImageMetadata: Sendable, Equatable {
+    public let url: URL
+    public let width: Int
+    public let height: Int
+    public let fileSizeBytes: Int64
+    public let formatLabel: String
+
+    public var formattedSize: String {
+        ByteCountFormatter.string(fromByteCount: fileSizeBytes, countStyle: .file)
+    }
+}
+
+public enum ImageViewerService {
+    public static let supportedExtensions: Set<String> = [
+        "png", "jpg", "jpeg", "webp", "psd", "heic", "heif",
+        "gif", "tiff", "tif", "bmp", "ico", "avif", "jxl",
+        "svg", "dng", "cr2", "cr3", "nef", "arw", "raf", "rw2"
+    ]
+
+    private static let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+
+    public static func isSupportedImageURL(_ url: URL) -> Bool {
+        let ext = url.pathExtension.lowercased()
+        guard !ext.isEmpty else { return false }
+        return supportedExtensions.contains(ext)
+    }
+
+    /// Scans the parent folder of `fileURL` for all supported image files (including PSD/WebP/RAW),
+    /// sorted naturally so mouse-wheel / slideshow navigation moves smoothly through every sibling image.
+    public static func indexSiblingImages(for fileURL: URL) -> (urls: [URL], currentIndex: Int) {
+        let stdTarget = fileURL.standardizedFileURL
+        let folder = stdTarget.deletingLastPathComponent()
+
+        guard let contents = try? FileManager.default.contentsOfDirectory(
+            at: folder,
+            includingPropertiesForKeys: [.isRegularFileKey, .isHiddenKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return ([stdTarget], 0)
+        }
+
+        var siblings = contents.filter { url in
+            isSupportedImageURL(url)
+        }.map { $0.standardizedFileURL }
+
+        if !siblings.contains(stdTarget), FileManager.default.fileExists(atPath: stdTarget.path) {
+            siblings.append(stdTarget)
+        }
+
+        siblings.sort { lhs, rhs in
+            lhs.lastPathComponent.localizedStandardCompare(rhs.lastPathComponent) == .orderedAscending
+        }
+
+        let idx = siblings.firstIndex(of: stdTarget) ?? 0
+        return (siblings, idx)
+    }
+
+    /// Scans all supported images inside a chosen directory.
+    public static func indexImagesInDirectory(_ folderURL: URL) -> [URL] {
+        guard let contents = try? FileManager.default.contentsOfDirectory(
+            at: folderURL,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        ) else {
+            return []
+        }
+        return contents
+            .filter { isSupportedImageURL($0) }
+            .map { $0.standardizedFileURL }
+            .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
+    }
+
+    /// Decodes any supported image format including PSD, WebP, HEIC, AVIF, JXL, GIF, RAW, and SVG.
+    public static func loadCGImage(from url: URL, maxPixelSize: Int? = nil) async -> CGImage? {
+        // 1. Primary high-speed path: ImageIO (natively decodes PSD, WebP, AVIF, HEIC, PNG, JPG, GIF, TIFF, BMP, ICO, RAW)
+        if let cg = decodeWithImageIO(url: url, maxPixelSize: maxPixelSize) {
+            return cg
+        }
+
+        // 2. Fallback: NSImage (handles SVG & some legacy formats)
+        if let nsImage = NSImage(contentsOf: url) {
+            let targetSize: NSSize
+            if let maxPx = maxPixelSize, nsImage.size.width > 0, nsImage.size.height > 0 {
+                let ratio = min(CGFloat(maxPx) / max(nsImage.size.width, nsImage.size.height), 1.0)
+                targetSize = NSSize(width: max(1, nsImage.size.width * ratio), height: max(1, nsImage.size.height * ratio))
+            } else {
+                targetSize = nsImage.size.width > 0 ? nsImage.size : NSSize(width: 1200, height: 900)
+            }
+            var rect = CGRect(origin: .zero, size: targetSize)
+            if let cg = nsImage.cgImage(forProposedRect: &rect, context: nil, hints: nil) {
+                return cg
+            }
+        }
+
+        // 3. QuickLookThumbnailing fallback (renders PSDs saved without Photoshop "Maximize Compatibility" & complex SVGs)
+        let reqSize = CGFloat(maxPixelSize ?? 2048)
+        let request = QLThumbnailGenerator.Request(
+            fileAt: url,
+            size: CGSize(width: reqSize, height: reqSize),
+            scale: 2.0,
+            representationTypes: .thumbnail
+        )
+        return await withCheckedContinuation { continuation in
+            QLThumbnailGenerator.shared.generateBestRepresentation(for: request) { rep, _ in
+                continuation.resume(returning: rep?.cgImage)
+            }
+        }
+    }
+
+    private static func decodeWithImageIO(url: URL, maxPixelSize: Int?) -> CGImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else {
+            return nil
+        }
+
+        if let maxPx = maxPixelSize {
+            let opts: [CFString: Any] = [
+                kCGImageSourceCreateThumbnailFromImageAlways: true,
+                kCGImageSourceCreateThumbnailWithTransform: true,
+                kCGImageSourceThumbnailMaxPixelSize: max(64, maxPx),
+                kCGImageSourceShouldCacheImmediately: true
+            ]
+            if let thumb = CGImageSourceCreateThumbnailAtIndex(source, 0, opts as CFDictionary) {
+                return thumb
+            }
+        }
+
+        let props = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any]
+        let orientationRaw = (props?[kCGImagePropertyOrientation] as? UInt32) ?? 1
+
+        let decodeOpts: [CFString: Any] = [
+            kCGImageSourceShouldCacheImmediately: true
+        ]
+        guard let rawImage = CGImageSourceCreateImageAtIndex(source, 0, decodeOpts as CFDictionary) else {
+            return nil
+        }
+
+        // Respect EXIF orientation cleanly if rotated
+        if orientationRaw != 1 {
+            let ci = CIImage(cgImage: rawImage).oriented(forExifOrientation: Int32(orientationRaw))
+            if let oriented = ciContext.createCGImage(ci, from: ci.extent) {
+                return oriented
+            }
+        }
+        return rawImage
+    }
+
+    /// Applies brightness, contrast, saturation, exposure, warmth, rotation, and flips via CoreImage GPU pipeline.
+    public static func applyAdjustments(_ adj: ImageColorAdjustment, to base: CGImage) -> CGImage {
+        guard !adj.isIdentity else { return base }
+
+        var ci = CIImage(cgImage: base)
+
+        if abs(adj.brightness) > 0.001 || abs(adj.contrast - 1.0) > 0.001 || abs(adj.saturation - 1.0) > 0.001 {
+            if let filter = CIFilter(name: "CIColorControls") {
+                filter.setValue(ci, forKey: kCIInputImageKey)
+                filter.setValue(adj.brightness, forKey: kCIInputBrightnessKey)
+                filter.setValue(adj.contrast, forKey: kCIInputContrastKey)
+                filter.setValue(adj.saturation, forKey: kCIInputSaturationKey)
+                if let out = filter.outputImage { ci = out }
+            }
+        }
+
+        if abs(adj.exposure) > 0.001 {
+            if let filter = CIFilter(name: "CIExposureAdjust") {
+                filter.setValue(ci, forKey: kCIInputImageKey)
+                filter.setValue(adj.exposure, forKey: kCIInputEVKey)
+                if let out = filter.outputImage { ci = out }
+            }
+        }
+
+        if abs(adj.warmth) > 0.001 {
+            if let filter = CIFilter(name: "CITemperatureAndTint") {
+                filter.setValue(ci, forKey: kCIInputImageKey)
+                // Positive warmth shifts color temperature warmer (higher target neutral Kelvin vs 6500K)
+                let neutralTemp = 6500.0 + adj.warmth * 2600.0
+                filter.setValue(CIVector(x: 6500, y: 0), forKey: "inputNeutral")
+                filter.setValue(CIVector(x: neutralTemp, y: 0), forKey: "inputTargetNeutral")
+                if let out = filter.outputImage { ci = out }
+            }
+        }
+
+        if adj.flipHorizontal {
+            ci = ci.oriented(.upMirrored)
+        }
+        if adj.flipVertical {
+            ci = ci.oriented(.downMirrored)
+        }
+
+        let normRot = ((adj.rotationDegrees % 360) + 360) % 360
+        switch normRot {
+        case 90:
+            ci = ci.oriented(.right)
+        case 180:
+            ci = ci.oriented(.down)
+        case 270:
+            ci = ci.oriented(.left)
+        default:
+            break
+        }
+
+        return ciContext.createCGImage(ci, from: ci.extent) ?? base
+    }
+
+    /// Resizes a CGImage by either explicit max pixel width or scale factor.
+    public static func resizeImage(_ image: CGImage, maxWidth: Int?, scale: Double) -> CGImage? {
+        let origW = CGFloat(image.width)
+        let origH = CGFloat(image.height)
+        guard origW > 0, origH > 0 else { return nil }
+
+        let targetScale: CGFloat
+        if let maxW = maxWidth, maxW >= 16, Int(origW) > maxW {
+            targetScale = CGFloat(maxW) / origW
+        } else {
+            targetScale = CGFloat(max(0.10, min(1.0, scale)))
+        }
+
+        if targetScale >= 0.999 {
+            return image
+        }
+
+        let outW = max(1, Int(round(origW * targetScale)))
+        let outH = max(1, Int(round(origH * targetScale)))
+        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: outW,
+            height: outH,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+        ) else {
+            return nil
+        }
+        ctx.interpolationQuality = .high
+        ctx.draw(image, in: CGRect(x: 0, y: 0, width: outW, height: outH))
+        return ctx.makeImage()
+    }
+
+    public static func readMetadata(url: URL, cgImage: CGImage) -> ViewedImageMetadata {
+        let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
+        let bytes = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let ext = url.pathExtension.uppercased()
+        return ViewedImageMetadata(
+            url: url,
+            width: cgImage.width,
+            height: cgImage.height,
+            fileSizeBytes: bytes,
+            formatLabel: ext.isEmpty ? "IMG" : ext
+        )
+    }
+
+    // MARK: - Hex Color Utilities
+
+    public static func nsColor(fromHex hex: String) -> NSColor {
+        let cleaned = hex.trimmingCharacters(in: CharacterSet.alphanumerics.inverted)
+        var intVal: UInt64 = 0
+        Scanner(string: cleaned).scanHexInt64(&intVal)
+        let r, g, b: CGFloat
+        if cleaned.count == 6 {
+            r = CGFloat((intVal >> 16) & 0xFF) / 255.0
+            g = CGFloat((intVal >> 8) & 0xFF) / 255.0
+            b = CGFloat(intVal & 0xFF) / 255.0
+        } else {
+            r = 0; g = 0; b = 0
+        }
+        return NSColor(srgbRed: r, green: g, blue: b, alpha: 1.0)
+    }
+
+    public static func hexString(from nsColor: NSColor) -> String {
+        let c = nsColor.usingColorSpace(.sRGB) ?? nsColor
+        let r = Int(round(max(0, min(1, c.redComponent)) * 255))
+        let g = Int(round(max(0, min(1, c.greenComponent)) * 255))
+        let b = Int(round(max(0, min(1, c.blueComponent)) * 255))
+        return String(format: "#%02X%02X%02X", r, g, b)
+    }
+}

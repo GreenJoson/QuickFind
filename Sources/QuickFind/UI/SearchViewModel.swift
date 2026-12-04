@@ -51,6 +51,7 @@ public final class SearchViewModel: ObservableObject {
     public var onRequestOpenSettings: (() -> Void)?
     public var onRequestOpenCleaner: (() -> Void)?
     public var onRequestQuickLook: ((URL) -> Void)?
+    public var onRequestOpenInImageViewer: ((URL) -> Void)?
     public var onTranslationModeChanged: ((Bool) -> Void)?
 
     private var toastTask: Task<Void, Never>?
@@ -347,6 +348,11 @@ public final class SearchViewModel: ObservableObject {
         }
         guard let entry = selectedEntry else { return }
         open(entry)
+    }
+
+    public func openInImageViewer(_ entry: FileEntry) {
+        let url = URL(fileURLWithPath: entry.path)
+        onRequestOpenInImageViewer?(url)
     }
 
     public func open(_ entry: FileEntry) {

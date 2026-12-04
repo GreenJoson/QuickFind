@@ -34,6 +34,11 @@ struct SettingsView: View {
                 .tabItem {
                     Label("截图与录屏", systemImage: "camera.viewfinder")
                 }
+
+            aboutTab
+                .tabItem {
+                    Label("关于 QuickFind", systemImage: "info.circle")
+                }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .padding(14)
@@ -373,6 +378,58 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    private var aboutTab: some View {
+        VStack(spacing: 18) {
+            Spacer(minLength: 10)
+
+            QuickFindBrandEmblem(size: 72)
+                .shadow(color: .black.opacity(0.14), radius: 10, y: 4)
+
+            VStack(spacing: 6) {
+                Text(AppBrandInfo.name)
+                    .font(.system(size: 24, weight: .bold))
+                Text("版本 \(AppBrandInfo.version) (Build \(AppBrandInfo.build))")
+                    .font(.system(size: 13, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 3)
+                    .background(Color.primary.opacity(0.06))
+                    .clipShape(Capsule())
+            }
+
+            Text("Everything for macOS · 100% 原生 Swift 一体化效率工作台")
+                .font(.system(size: 13))
+                .foregroundStyle(.secondary)
+
+            VStack(alignment: .leading, spacing: 6) {
+                Label("毫秒级本地文件搜索 · 实时 FSEvents · 任意路径直达", systemImage: "magnifyingglass")
+                Label("5 引擎并发长文翻译 · 离线词典 · 语音朗读", systemImage: "character.book.closed")
+                Label("全能看图器 · PSD/WebP/HEIC/RAW · 滚轮轮播 · 调色与格式关联", systemImage: "photo.on.rectangle.angled")
+                Label("定格截图与标注 · 画笔/画圈/标题/马赛克/水印 · WebP 压缩", systemImage: "camera.viewfinder")
+                Label("硬件加速桌面录屏 · MP4 时间轴裁剪与多档压缩", systemImage: "record.circle")
+                Label("深度磁盘缓存清理 · 软件连根卸载 · 大文件雷达", systemImage: "sparkles")
+            }
+            .font(.system(size: 12.5))
+            .padding(14)
+            .background(Color.primary.opacity(0.04))
+            .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+
+            HStack(spacing: 14) {
+                if let repoURL = URL(string: "https://github.com/GreenJoson/QuickFind") {
+                    Link("GitHub 开源主页", destination: repoURL)
+                        .font(.system(size: 12.5, weight: .medium))
+                }
+                Text("·").foregroundStyle(.tertiary)
+                Text("MIT License · Bundle ID: \(Bundle.main.bundleIdentifier ?? "app.quickfind.macos")")
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer(minLength: 10)
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     private func pickCaptureDirectory() {

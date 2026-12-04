@@ -1,0 +1,834 @@
+import AppKit
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct ImageViewerView: View {
+    @ObservedObject var viewModel: ImageViewerViewModel
+
+    @State private var showColorPanel: Bool = false
+    @State private var showExportPanel: Bool = false
+    @State private var showBackgroundPopover: Bool = false
+    @State private var showAssociationSheet: Bool = false
+    @State private var showFilmstrip: Bool = true
+    @State private var customBgColor: Color = .black
+    @State private var isDropTargeted: Bool = false
+
+    private let bgPresets: [(String, String)] = [
+        ("纯黑", "#000000"),
+        ("深灰", "#1C1C1E"),
+        ("中灰", "#3A3A3C"),
+        ("浅灰", "#D1D1D6"),
+        ("纯白", "#FFFFFF")
+    ]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            topToolbar
+            Divider().opacity(0.6)
+
+            if let err = viewModel.errorMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                    Text(err)
+                        .font(.system(size: 12))
+                        .lineLimit(2)
+                    Spacer()
+                    Button { viewModel.errorMessage = nil } label: {
+                        Image(systemName: "xmark").font(.system(size: 10))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 14)
+                .padding(.vertical, 6)
+                .background(Color.orange.opacity(0.14))
+            }
+
+            HStack(spacing: 0) {
+                VStack(spacing: 0) {
+                    viewerCanvasArea
+                    if showFilmstrip && viewModel.imageURLs.count > 1 {
+                        Divider().opacity(0.5)
+                        thumbnailFilmstrip
+                    }
+                }
+
+                if showColorPanel && viewModel.rawImage != nil {
+                    Divider().opacity(0.6)
+                    colorGradingDrawer
+                } else if showExportPanel && viewModel.rawImage != nil {
+                    Divider().opacity(0.6)
+                    resizeCompressDrawer
+                }
+            }
+
+            Divider().opacity(0.6)
+            bottomStatusBar
+        }
+        .onDrop(of: [.fileURL], isTargeted: $isDropTargeted) { providers in
+            guard let first = providers.first else { return false }
+            _ = first.loadObject(ofClass: URL.self) { url, _ in
+                guard let url = url else { return }
+                Task { @MainActor in
+                    viewModel.openURL(url)
+                }
+            }
+            return true
+        }
+        .sheet(isPresented: $showAssociationSheet) {
+            formatAssociationSheet
+        }
+        .onAppear {
+            customBgColor = Color(nsColor: viewModel.backgroundNSColor)
+        }
+    }
+
+    // MARK: - Top Toolbar
+
+    private var topToolbar: some View {
+        HStack(spacing: 7) {
+            Button {
+                viewModel.openFilePanel()
+            } label: {
+                Label("打开图片", systemImage: "folder.badge.plus")
+                    .font(.system(size: 12, weight: .semibold))
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+
+            // Prev / Counter / Next / Slideshow
+            HStack(spacing: 3) {
+                Button {
+                    viewModel.showPrevious()
+                } label: {
+                    Image(systemName: "chevron.left")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(viewModel.imageURLs.count <= 1)
+                .help("上一张（← 或鼠标上滚）")
+
+                Text(viewModel.counterText)
+                    .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .frame(minWidth: 50)
+
+                Button {
+                    viewModel.showNext()
+                } label: {
+                    Image(systemName: "chevron.right")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(viewModel.imageURLs.count <= 1)
+                .help("下一张（→ 或鼠标下滚）")
+
+                Menu {
+                    Button(viewModel.isSlideshowPlaying ? "暂停轮播" : "开始自动轮播") {
+                        viewModel.toggleSlideshow()
+                    }
+                    Divider()
+                    Button("每 2 秒切图") { viewModel.slideshowIntervalSeconds = 2 }
+                    Button("每 3 秒切图（推荐）") { viewModel.slideshowIntervalSeconds = 3 }
+                    Button("每 5 秒切图") { viewModel.slideshowIntervalSeconds = 5 }
+                    Button("每 10 秒切图") { viewModel.slideshowIntervalSeconds = 10 }
+                } label: {
+                    Label(viewModel.isSlideshowPlaying ? "轮播中" : "轮播", systemImage: viewModel.isSlideshowPlaying ? "pause.circle.fill" : "play.circle")
+                        .font(.system(size: 11.5, weight: .medium))
+                } primaryAction: {
+                    viewModel.toggleSlideshow()
+                }
+                .menuStyle(.borderedButton)
+                .controlSize(.small)
+                .tint(viewModel.isSlideshowPlaying ? .orange : nil)
+                .fixedSize()
+                .disabled(viewModel.imageURLs.count <= 1)
+                .help("点击开关轮播下一张，点右侧箭头调节速度")
+            }
+
+            Divider().frame(height: 18)
+
+            // Rotate & Zoom controls
+            HStack(spacing: 3) {
+                Button { viewModel.rotateLeft() } label: { Image(systemName: "rotate.left") }
+                    .buttonStyle(.bordered).controlSize(.small)
+                    .disabled(viewModel.rawImage == nil).help("逆时针旋转 90°")
+
+                Button { viewModel.rotateRight() } label: { Image(systemName: "rotate.right") }
+                    .buttonStyle(.bordered).controlSize(.small)
+                    .disabled(viewModel.rawImage == nil).help("顺时针旋转 90°")
+
+                Button {
+                    viewModel.zoomScale = (viewModel.zoomScale <= 0.001) ? 1.0 : 0
+                } label: {
+                    Text(viewModel.zoomScale <= 0.001 ? "适应" : "\(Int(round(viewModel.zoomScale * 100)))%")
+                        .font(.system(size: 11, design: .monospaced))
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(viewModel.rawImage == nil)
+                .help("切换 适应窗口 / 100% 原始尺寸（⌘ + 滚轮缩放）")
+            }
+
+            Divider().frame(height: 18)
+
+            // Creative & Export tools: Color Grading / Annotate / Capture / Compress & Convert
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    showColorPanel.toggle()
+                    if showColorPanel { showExportPanel = false }
+                }
+            } label: {
+                Label("调色", systemImage: "slider.horizontal.3")
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .tint(showColorPanel || !viewModel.adjustment.isIdentity ? .accentColor : nil)
+            .controlSize(.small)
+            .disabled(viewModel.rawImage == nil)
+
+            Button {
+                withAnimation(.easeInOut(duration: 0.15)) {
+                    showExportPanel.toggle()
+                    if showExportPanel { showColorPanel = false }
+                }
+            } label: {
+                Label("缩放/压缩/转格式", systemImage: "arrow.down.right.and.arrow.up.left")
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .tint(showExportPanel ? .accentColor : nil)
+            .controlSize(.small)
+            .disabled(viewModel.rawImage == nil)
+
+            Button {
+                viewModel.sendCurrentToAnnotationStudio()
+            } label: {
+                Label("标注/马赛克", systemImage: "pencil.tip.crop.circle")
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(viewModel.rawImage == nil)
+            .help("带当前调色送入标注工作室进行画笔、画圈、打标题、马赛克与水印")
+
+            Button {
+                viewModel.onStartRegionCapture?()
+            } label: {
+                Image(systemName: "crop")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("局部区域截图")
+
+            Spacer(minLength: 4)
+
+            // Custom Background Picker (default black)
+            Button {
+                showBackgroundPopover.toggle()
+            } label: {
+                HStack(spacing: 4) {
+                    Circle()
+                        .fill(viewModel.useCheckerboard ? Color.gray : Color(nsColor: viewModel.backgroundNSColor))
+                        .frame(width: 12, height: 12)
+                        .overlay(Circle().stroke(Color.primary.opacity(0.35), lineWidth: 0.8))
+                    Text("背景")
+                        .font(.system(size: 11.5))
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .popover(isPresented: $showBackgroundPopover, arrowEdge: .bottom) {
+                backgroundPickerPopover
+            }
+
+            // Windows-style File Format Association button
+            Button {
+                viewModel.refreshAssociations()
+                showAssociationSheet = true
+            } label: {
+                Label("关联格式", systemImage: "link.badge.plus")
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("关联 PNG/JPG/WebP/PSD 等图片后缀，双击默认用 QuickFind 看图")
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 8)
+    }
+
+    // MARK: - Main Black/Custom Canvas Area
+
+    private var viewerCanvasArea: some View {
+        ZStack {
+            if let img = viewModel.displayedImage {
+                ImageViewerCanvasView(
+                    image: img,
+                    backgroundColor: viewModel.backgroundNSColor,
+                    useCheckerboard: viewModel.useCheckerboard,
+                    zoomScale: $viewModel.zoomScale,
+                    onPrevious: { viewModel.showPrevious() },
+                    onNext: { viewModel.showNext() },
+                    onToggleSlideshow: { viewModel.toggleSlideshow() }
+                )
+
+                // Subtle floating left/right arrows for effortless mouse navigation
+                if viewModel.imageURLs.count > 1 {
+                    HStack {
+                        Button {
+                            viewModel.showPrevious()
+                        } label: {
+                            Image(systemName: "chevron.left")
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.9))
+                                .frame(width: 36, height: 54)
+                                .background(Color.black.opacity(0.45))
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.leading, 12)
+
+                        Spacer()
+
+                        Button {
+                            viewModel.showNext()
+                        } label: {
+                            Image(systemName: "chevron.right")
+                                .font(.system(size: 18, weight: .bold))
+                                .foregroundStyle(.white.opacity(0.9))
+                                .frame(width: 36, height: 54)
+                                .background(Color.black.opacity(0.45))
+                                .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .padding(.trailing, 12)
+                    }
+                }
+            } else {
+                emptyViewerState
+            }
+
+            if viewModel.isLoading {
+                ProgressView("正在解码图片…")
+                    .padding(14)
+                    .background(.ultraThinMaterial)
+                    .clipShape(RoundedRectangle(cornerRadius: 10, style: .continuous))
+            }
+
+            if isDropTargeted {
+                RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    .stroke(Color.accentColor, style: StrokeStyle(lineWidth: 3, dash: [8, 5]))
+                    .padding(10)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+    }
+
+    private var emptyViewerState: some View {
+        ZStack {
+            Color(nsColor: viewModel.backgroundNSColor)
+
+            VStack(spacing: 18) {
+                Image(systemName: "photo.on.rectangle.angled")
+                    .font(.system(size: 46, weight: .light))
+                    .foregroundStyle(.white.opacity(0.85))
+
+                VStack(spacing: 6) {
+                    Text("QuickFind 极速看图器")
+                        .font(.system(size: 18, weight: .semibold))
+                        .foregroundStyle(.white)
+                    Text("支持 PNG · JPG · WebP · PSD · HEIC · GIF · SVG · AVIF · RAW · TIFF · BMP")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.white.opacity(0.65))
+                    Text("拖入任意图片或点击打开：自动索引同目录全部图片，滚轮切下一张、支持轮播/调色/标注/压缩转格式")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.white.opacity(0.5))
+                }
+
+                HStack(spacing: 12) {
+                    Button {
+                        viewModel.openFilePanel()
+                    } label: {
+                        Label("打开图片或文件夹…", systemImage: "folder.badge.plus")
+                            .font(.system(size: 13, weight: .semibold))
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.borderedProminent)
+
+                    Button {
+                        viewModel.refreshAssociations()
+                        showAssociationSheet = true
+                    } label: {
+                        Label("关联系统图片格式（设为默认看图）", systemImage: "link.badge.plus")
+                            .font(.system(size: 12.5))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.white)
+                }
+            }
+            .padding(24)
+        }
+    }
+
+    // MARK: - Bottom Thumbnail Filmstrip
+
+    private var thumbnailFilmstrip: some View {
+        ScrollViewReader { proxy in
+            ScrollView(.horizontal, showsIndicators: false) {
+                LazyHStack(spacing: 6) {
+                    ForEach(Array(viewModel.imageURLs.enumerated()), id: \.element) { idx, url in
+                        let isSelected = (idx == viewModel.currentIndex)
+                        Button {
+                            viewModel.selectIndex(idx)
+                        } label: {
+                            ZStack {
+                                if let thumb = viewModel.thumbnails[url] {
+                                    Image(decorative: thumb, scale: 1.0)
+                                        .resizable()
+                                        .aspectRatio(contentMode: .fill)
+                                } else {
+                                    Color.white.opacity(0.08)
+                                    Text(url.pathExtension.uppercased())
+                                        .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(.secondary)
+                                }
+                            }
+                            .frame(width: 62, height: 46)
+                            .clipped()
+                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                    .stroke(isSelected ? Color.accentColor : Color.white.opacity(0.15), lineWidth: isSelected ? 2.2 : 0.8)
+                            )
+                        }
+                        .buttonStyle(.plain)
+                        .id(idx)
+                        .help(url.lastPathComponent)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 6)
+            }
+            .frame(height: 60)
+            .background(Color.black.opacity(0.82))
+            .onChange(of: viewModel.currentIndex) { _, newIdx in
+                withAnimation(.easeOut(duration: 0.15)) {
+                    proxy.scrollTo(newIdx, anchor: .center)
+                }
+            }
+        }
+    }
+
+    // MARK: - Right Inspector: Color Grading
+
+    private var colorGradingDrawer: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                HStack {
+                    Label("简易调色与变换", systemImage: "slider.horizontal.3")
+                        .font(.system(size: 13, weight: .semibold))
+                    Spacer()
+                    Button("还原") { viewModel.resetAdjustments() }
+                        .buttonStyle(.link)
+                        .font(.system(size: 11.5))
+                        .disabled(viewModel.adjustment.isIdentity)
+                }
+
+                adjustSlider(title: "亮度", value: $viewModel.adjustment.brightness, range: -0.45...0.45, display: String(format: "%+.0f%%", viewModel.adjustment.brightness * 100))
+                adjustSlider(title: "对比度", value: $viewModel.adjustment.contrast, range: 0.5...1.8, display: String(format: "%.0f%%", viewModel.adjustment.contrast * 100))
+                adjustSlider(title: "饱和度", value: $viewModel.adjustment.saturation, range: 0.0...2.0, display: String(format: "%.0f%%", viewModel.adjustment.saturation * 100))
+                adjustSlider(title: "曝光", value: $viewModel.adjustment.exposure, range: -1.8...1.8, display: String(format: "%+.2f EV", viewModel.adjustment.exposure))
+                adjustSlider(title: "色温", value: $viewModel.adjustment.warmth, range: -1.0...1.0, display: String(format: "%+.0f", viewModel.adjustment.warmth * 100))
+
+                Divider()
+
+                Text("旋转与翻转")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.secondary)
+
+                HStack(spacing: 6) {
+                    Button { viewModel.rotateLeft() } label: { Label("左转", systemImage: "rotate.left").font(.system(size: 11)) }
+                        .buttonStyle(.bordered).controlSize(.small)
+                    Button { viewModel.rotateRight() } label: { Label("右转", systemImage: "rotate.right").font(.system(size: 11)) }
+                        .buttonStyle(.bordered).controlSize(.small)
+                }
+
+                HStack(spacing: 6) {
+                    Button { viewModel.toggleFlipHorizontal() } label: { Label("水平翻转", systemImage: "arrow.left.and.right.righttriangle.left.righttriangle.right").font(.system(size: 11)) }
+                        .buttonStyle(.bordered).controlSize(.small)
+                    Button { viewModel.toggleFlipVertical() } label: { Label("垂直翻转", systemImage: "arrow.up.and.down.righttriangle.up.righttriangle.down").font(.system(size: 11)) }
+                        .buttonStyle(.bordered).controlSize(.small)
+                }
+
+                Divider()
+
+                VStack(spacing: 8) {
+                    Button {
+                        viewModel.copyCurrentToClipboard()
+                    } label: {
+                        Label("复制调色后图片", systemImage: "doc.on.doc")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        viewModel.exportSaveAs()
+                    } label: {
+                        Label("另存为图片…", systemImage: "square.and.arrow.down")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                }
+            }
+            .padding(14)
+        }
+        .frame(width: 248)
+        .background(Color.primary.opacity(0.03))
+    }
+
+    private func adjustSlider(title: String, value: Binding<Double>, range: ClosedRange<Double>, display: String) -> some View {
+        VStack(alignment: .leading, spacing: 4) {
+            HStack {
+                Text(title).font(.system(size: 12))
+                Spacer()
+                Text(display).font(.system(size: 11, design: .monospaced)).foregroundStyle(.secondary)
+            }
+            Slider(value: value, in: range)
+        }
+    }
+
+    // MARK: - Right Inspector: Resize, Compress & Format Convert
+
+    private var resizeCompressDrawer: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                Label("缩小尺寸 · 压缩 · 转格式", systemImage: "arrow.down.right.and.arrow.up.left")
+                    .font(.system(size: 13, weight: .semibold))
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("目标格式").font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary)
+                    Picker("", selection: $viewModel.exportFormat) {
+                        ForEach(ImageExportFormat.allCases) { fmt in
+                            Text(fmt.displayName).tag(fmt)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("压缩模式").font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary)
+                    Picker("", selection: $viewModel.exportCompressionMode) {
+                        ForEach(ImageCompressionMode.allCases) { mode in
+                            Text(mode.displayName).tag(mode)
+                        }
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+
+                    if viewModel.exportCompressionMode == .compressed && viewModel.exportFormat.supportsLossyQuality {
+                        HStack {
+                            Text("画质 \(Int(viewModel.exportQuality * 100))%").font(.system(size: 11.5))
+                            Spacer()
+                        }
+                        Slider(value: $viewModel.exportQuality, in: 0.25...0.95, step: 0.05)
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("缩小尺寸").font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary)
+                    Picker("", selection: $viewModel.exportScale) {
+                        Text("100%").tag(1.0)
+                        Text("75%").tag(0.75)
+                        Text("50%").tag(0.50)
+                        Text("25%").tag(0.25)
+                    }
+                    .labelsHidden()
+                    .pickerStyle(.segmented)
+
+                    TextField("或指定最大宽度 px（如 1280）", text: $viewModel.exportCustomMaxWidthText)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 12))
+                }
+
+                // Live Size Comparison Card
+                if let meta = viewModel.metadata {
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("预计导出体积")
+                            .font(.system(size: 11, weight: .semibold))
+                            .foregroundStyle(.secondary)
+                        if viewModel.isEstimatingExport {
+                            ProgressView().controlSize(.small)
+                        } else if let est = viewModel.estimatedExportBytes {
+                            HStack {
+                                Text("原图 \(meta.formattedSize)")
+                                    .font(.system(size: 11, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                Image(systemName: "arrow.right")
+                                    .font(.system(size: 10))
+                                Text(ImageExportService.formatByteCount(est))
+                                    .font(.system(size: 12, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(Int64(est) < meta.fileSizeBytes ? .green : .primary)
+                            }
+                        }
+                    }
+                    .padding(10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .background(Color.primary.opacity(0.05))
+                    .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                }
+
+                VStack(spacing: 8) {
+                    Button {
+                        viewModel.exportToSameDirectory()
+                    } label: {
+                        Label("导出到当前目录 (\(viewModel.exportFormat.displayName))", systemImage: "square.and.arrow.down")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+
+                    Button {
+                        viewModel.exportSaveAs()
+                    } label: {
+                        Label("另存为…", systemImage: "square.and.arrow.down.on.square")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+
+                    Button {
+                        viewModel.copyCurrentToClipboard()
+                    } label: {
+                        Label("复制到剪贴板", systemImage: "doc.on.doc")
+                            .frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+            .padding(14)
+        }
+        .frame(width: 256)
+        .background(Color.primary.opacity(0.03))
+    }
+
+    // MARK: - Background Color Popover
+
+    private var backgroundPickerPopover: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("自定义看图背景颜色（默认纯黑）")
+                .font(.system(size: 12.5, weight: .semibold))
+
+            HStack(spacing: 8) {
+                ForEach(bgPresets, id: \.1) { name, hex in
+                    Button {
+                        viewModel.useCheckerboard = false
+                        viewModel.backgroundHex = hex
+                        customBgColor = Color(nsColor: ImageViewerService.nsColor(fromHex: hex))
+                    } label: {
+                        VStack(spacing: 4) {
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(Color(nsColor: ImageViewerService.nsColor(fromHex: hex)))
+                                .frame(width: 34, height: 26)
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                        .stroke(
+                                            (!viewModel.useCheckerboard && viewModel.backgroundHex.uppercased() == hex)
+                                                ? Color.accentColor
+                                                : Color.gray.opacity(0.45),
+                                            lineWidth: (!viewModel.useCheckerboard && viewModel.backgroundHex.uppercased() == hex) ? 2.2 : 1
+                                        )
+                                )
+                            Text(name).font(.system(size: 10)).foregroundStyle(.secondary)
+                        }
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+
+            Toggle("透明棋盘格背景（查看 PNG / PSD 透明通道）", isOn: $viewModel.useCheckerboard)
+                .font(.system(size: 12))
+
+            HStack {
+                Text("自定义颜色")
+                    .font(.system(size: 12))
+                Spacer()
+                ColorPicker("", selection: $customBgColor, supportsOpacity: false)
+                    .labelsHidden()
+                    .onChange(of: customBgColor) { _, newColor in
+                        viewModel.useCheckerboard = false
+                        viewModel.backgroundHex = ImageViewerService.hexString(from: NSColor(newColor))
+                    }
+            }
+        }
+        .padding(14)
+        .frame(width: 290)
+    }
+
+    // MARK: - Windows-Style File Format Association Sheet
+
+    private var formatAssociationSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("关联系统图片格式（设为默认看图软件）")
+                        .font(.system(size: 16, weight: .semibold))
+                    Text("勾选需要关联的图片后缀后点击应用，以后在访达中双击对应图片或 PSD 文件将默认使用 QuickFind 看图器打开。")
+                        .font(.system(size: 12))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("关闭") { showAssociationSheet = false }
+            }
+
+            HStack(spacing: 8) {
+                Button("全选常用图片") {
+                    viewModel.selectCommonAssociationFormats(includePSD: false)
+                }
+                .controlSize(.small)
+
+                Button("全选（含 PSD）") {
+                    viewModel.selectedAssociationFormats = Set(AssociableImageFormat.allCases)
+                }
+                .controlSize(.small)
+
+                Button("清空勾选") {
+                    viewModel.selectedAssociationFormats.removeAll()
+                }
+                .controlSize(.small)
+
+                Spacer()
+
+                Button("恢复 macOS 预览默认") {
+                    viewModel.restoreSystemPreviewAssociations()
+                }
+                .controlSize(.small)
+                .disabled(viewModel.isUpdatingAssociations)
+            }
+
+            List {
+                ForEach(viewModel.associationStatuses) { item in
+                    HStack {
+                        Toggle(isOn: Binding(
+                            get: { viewModel.selectedAssociationFormats.contains(item.format) },
+                            set: { checked in
+                                if checked {
+                                    viewModel.selectedAssociationFormats.insert(item.format)
+                                } else {
+                                    viewModel.selectedAssociationFormats.remove(item.format)
+                                }
+                            }
+                        )) {
+                            Text(item.format.displayName)
+                                .font(.system(size: 12.5, weight: .medium))
+                        }
+                        .toggleStyle(.checkbox)
+
+                        Spacer()
+
+                        Text(item.isQuickFindDefault ? "当前默认：QuickFind ✓" : "当前默认：\(item.currentAppName)")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(item.isQuickFindDefault ? .green : .secondary)
+                    }
+                    .padding(.vertical, 2)
+                }
+            }
+            .listStyle(.bordered)
+            .frame(height: 290)
+
+            HStack {
+                if let msg = viewModel.statusMessage {
+                    Text(msg)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(Color.accentColor)
+                } else {
+                    Text("提示：需从 /Applications/QuickFind.app 运行以写入系统默认关联。")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button {
+                    viewModel.applySelectedAssociations()
+                } label: {
+                    Text(viewModel.isUpdatingAssociations ? "正在关联…" : "应用勾选的格式关联")
+                        .font(.system(size: 12.5, weight: .semibold))
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(viewModel.isUpdatingAssociations || viewModel.selectedAssociationFormats.isEmpty)
+            }
+        }
+        .padding(18)
+        .frame(width: 560, height: 470)
+    }
+
+    // MARK: - Bottom Status Bar
+
+    private var bottomStatusBar: some View {
+        HStack(spacing: 10) {
+            if let meta = viewModel.metadata {
+                Text(meta.formatLabel)
+                    .font(.system(size: 10.5, weight: .bold, design: .monospaced))
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 2)
+                    .background(Color.accentColor.opacity(0.18))
+                    .foregroundStyle(Color.accentColor)
+                    .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+
+                Text(meta.url.lastPathComponent)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Text("\(meta.width) × \(meta.height)")
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+
+                Text(meta.formattedSize)
+                    .font(.system(size: 11, design: .monospaced))
+                    .foregroundStyle(.secondary)
+
+                Button("Finder") {
+                    viewModel.revealCurrentInFinder()
+                }
+                .buttonStyle(.link)
+                .font(.system(size: 11))
+            } else {
+                Text("滚轮切换上一张/下一张 · ⌘+滚轮缩放 · 双击切换 100%")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            }
+
+            Spacer()
+
+            if let status = viewModel.statusMessage {
+                Text(status)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(Color.accentColor)
+                    .lineLimit(1)
+            }
+
+            if viewModel.imageURLs.count > 1 {
+                Button {
+                    withAnimation(.easeInOut(duration: 0.14)) {
+                        showFilmstrip.toggle()
+                    }
+                } label: {
+                    Image(systemName: showFilmstrip ? "rectangle.bottomthird.inset.filled" : "rectangle")
+                        .font(.system(size: 12))
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .help(showFilmstrip ? "隐藏底部缩略图条" : "显示底部缩略图条")
+            }
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 6)
+    }
+}

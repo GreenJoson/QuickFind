@@ -20,6 +20,8 @@ public final class WorkspaceState: ObservableObject {
     @Published public var focusToken: Int = 0
     public var onTabChanged: ((WorkspaceTab) -> Void)?
     public var onRequestHideWindow: (() -> Void)?
+    public var onRequestMinimizeWindow: (() -> Void)?
+    public var onRequestZoomWindow: (() -> Void)?
 
     public init() {
         self.isSidebarCollapsed = AppSettings.shared.sidebarCollapsed
@@ -39,17 +41,24 @@ public final class WorkspaceState: ObservableObject {
 struct MainWorkspaceView: View {
     @ObservedObject var workspace: WorkspaceState
     @ObservedObject var searchViewModel: SearchViewModel
+    @ObservedObject var imageViewerViewModel: ImageViewerViewModel
     @ObservedObject var captureViewModel: CaptureViewModel
     @ObservedObject var recorderViewModel: RecorderViewModel
     @ObservedObject var cleanerViewModel: CleanerViewModel
     @ObservedObject var settings: AppSettings
 
+    @State private var hoverTrafficLights: Bool = false
+
     var body: some View {
-        HStack(spacing: 0) {
-            sidebar
+        VStack(spacing: 0) {
+            unifiedTitlebar
             Divider().opacity(0.65)
-            detailPane
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            HStack(spacing: 0) {
+                sidebar
+                Divider().opacity(0.65)
+                detailPane
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+            }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(VisualEffectBackground(material: .popover, blendingMode: .behindWindow))
@@ -60,95 +69,152 @@ struct MainWorkspaceView: View {
         )
     }
 
+    // MARK: - Unified macOS Titlebar (Traffic Lights + Sidebar Toggle + Full Brand & Version)
+
+    private var unifiedTitlebar: some View {
+        ZStack {
+            WindowDragHandle()
+
+            HStack(spacing: 12) {
+                // Classic macOS Red / Yellow / Green Traffic Lights
+                HStack(spacing: 7) {
+                    trafficLightDot(
+                        color: Color(red: 1.0, green: 0.37, blue: 0.34),
+                        symbol: "xmark",
+                        tooltip: "关闭窗口并自动收起到顶部状态栏 (⌘W)"
+                    ) {
+                        workspace.onRequestHideWindow?()
+                    }
+
+                    trafficLightDot(
+                        color: Color(red: 1.0, green: 0.74, blue: 0.18),
+                        symbol: "minus",
+                        tooltip: "缩小窗口 / 收起到顶部状态栏"
+                    ) {
+                        workspace.onRequestMinimizeWindow?()
+                    }
+
+                    trafficLightDot(
+                        color: Color(red: 0.16, green: 0.79, blue: 0.26),
+                        symbol: "plus",
+                        tooltip: "放大铺满屏幕 / 还原默认尺寸"
+                    ) {
+                        workspace.onRequestZoomWindow?()
+                    }
+                }
+                .onHover { hovering in
+                    hoverTrafficLights = hovering
+                }
+
+                Button {
+                    workspace.toggleSidebar()
+                } label: {
+                    Image(systemName: "sidebar.left")
+                        .font(.system(size: 13.5, weight: .medium))
+                        .foregroundStyle(.secondary)
+                        .frame(width: 26, height: 24)
+                        .background(Color.primary.opacity(0.05))
+                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+                .help(workspace.isSidebarCollapsed ? "展开侧边栏 (⌘\\)" : "折叠侧边栏 (⌘\\)")
+
+                // Full Brand Identity + Version Badge (never truncated!)
+                HStack(spacing: 7) {
+                    QuickFindBrandEmblem(size: 20)
+                    Text(AppBrandInfo.name)
+                        .font(.system(size: 13.5, weight: .bold))
+                        .foregroundStyle(.primary)
+                        .fixedSize()
+                    Text(AppBrandInfo.versionDisplay)
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.primary.opacity(0.07))
+                        .clipShape(Capsule())
+                        .fixedSize()
+                }
+
+                Divider()
+                    .frame(height: 14)
+                    .opacity(0.5)
+
+                Text(activeSubtitle)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+
+                Spacer()
+
+                if recorderViewModel.isRecording {
+                    Button {
+                        workspace.activeTab = .recorder
+                    } label: {
+                        HStack(spacing: 5) {
+                            Circle().fill(Color.red).frame(width: 7, height: 7)
+                            Text("录制中 \(recorderViewModel.formattedElapsed)")
+                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.red)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 3)
+                        .background(Color.red.opacity(0.12))
+                        .clipShape(Capsule())
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(.horizontal, 14)
+        }
+        .frame(height: 38)
+        .background(Color.primary.opacity(0.025))
+    }
+
+    private func trafficLightDot(
+        color: Color,
+        symbol: String,
+        tooltip: String,
+        action: @escaping () -> Void
+    ) -> some View {
+        Button(action: action) {
+            ZStack {
+                Circle()
+                    .fill(color)
+                    .frame(width: 12.5, height: 12.5)
+                    .overlay(
+                        Circle()
+                            .stroke(Color.black.opacity(0.14), lineWidth: 0.6)
+                    )
+                if hoverTrafficLights {
+                    Image(systemName: symbol)
+                        .font(.system(size: 7, weight: .black))
+                        .foregroundStyle(Color.black.opacity(0.62))
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .help(tooltip)
+    }
+
+    private var activeSubtitle: String {
+        switch workspace.activeTab {
+        case .viewer:
+            if let url = imageViewerViewModel.currentURL {
+                return "\(workspace.activeTab.title) · \(url.lastPathComponent) (\(imageViewerViewModel.counterText))"
+            }
+            return workspace.activeTab.title
+        default:
+            return workspace.activeTab.title
+        }
+    }
+
     // MARK: - Collapsible Left Sidebar
 
     private var sidebar: some View {
         let collapsed = workspace.isSidebarCollapsed
         return VStack(spacing: 0) {
-            // Top Brand & Window Controls (draggable region for moving window even on Studio tabs)
-            ZStack {
-                WindowDragHandle()
-                if collapsed {
-                    VStack(spacing: 6) {
-                        Button {
-                            workspace.onRequestHideWindow?()
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 26, height: 22)
-                                .background(Color.primary.opacity(0.05))
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .help("关闭窗口并最小化到顶部状态栏 (⌘W)")
-
-                        Button {
-                            workspace.toggleSidebar()
-                        } label: {
-                            Image(systemName: "sidebar.left")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 26, height: 24)
-                                .background(Color.primary.opacity(0.05))
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .help("展开侧边栏 (⌘\\)")
-                    }
-                    .padding(.vertical, 8)
-                } else {
-                    HStack(spacing: 8) {
-                        HStack(spacing: 6) {
-                            ZStack {
-                                RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                    .fill(Color.accentColor.opacity(0.18))
-                                    .frame(width: 24, height: 24)
-                                Image(systemName: "magnifyingglass")
-                                    .font(.system(size: 11.5, weight: .bold))
-                                    .foregroundStyle(Color.accentColor)
-                            }
-                            Text("QuickFind")
-                                .font(.system(size: 13.5, weight: .bold))
-                                .lineLimit(1)
-                        }
-                        Spacer(minLength: 4)
-
-                        Button {
-                            workspace.toggleSidebar()
-                        } label: {
-                            Image(systemName: "sidebar.left")
-                                .font(.system(size: 13, weight: .medium))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 26, height: 26)
-                                .background(Color.primary.opacity(0.05))
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .help("折叠侧边栏 (⌘\\)")
-
-                        Button {
-                            workspace.onRequestHideWindow?()
-                        } label: {
-                            Image(systemName: "xmark")
-                                .font(.system(size: 10.5, weight: .semibold))
-                                .foregroundStyle(.secondary)
-                                .frame(width: 24, height: 24)
-                                .background(Color.primary.opacity(0.05))
-                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                        }
-                        .buttonStyle(.plain)
-                        .help("关闭窗口并最小化到顶部状态栏 (⌘W)")
-                    }
-                    .padding(.horizontal, 12)
-                    .padding(.top, 12)
-                    .padding(.bottom, 10)
-                }
-            }
-            .frame(height: collapsed ? 68 : 48)
-
-            Divider().opacity(0.45)
-
             // Primary Navigation Tabs
             VStack(spacing: 4) {
                 ForEach(WorkspaceTab.primaryTabs) { tab in
@@ -204,31 +270,8 @@ struct MainWorkspaceView: View {
 
             Spacer()
 
-            // Live Status Pill
-            if recorderViewModel.isRecording {
-                Button {
-                    workspace.activeTab = .recorder
-                } label: {
-                    HStack(spacing: 6) {
-                        Circle()
-                            .fill(Color.red)
-                            .frame(width: 8, height: 8)
-                        if !collapsed {
-                            Text("录制中 \(recorderViewModel.formattedElapsed)")
-                                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(.red)
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
-                    .padding(.horizontal, 8)
-                    .background(Color.red.opacity(0.12))
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .padding(.horizontal, collapsed ? 8 : 10)
-                .padding(.bottom, 6)
-            } else if !collapsed {
+            // Live Index Status Pill
+            if !collapsed {
                 HStack(spacing: 5) {
                     Circle()
                         .fill(searchViewModel.isIndexing ? Color.orange : Color.green)
@@ -251,7 +294,7 @@ struct MainWorkspaceView: View {
                 .padding(.horizontal, collapsed ? 8 : 10)
                 .padding(.vertical, 8)
         }
-        .frame(width: collapsed ? 58 : 172)
+        .frame(width: collapsed ? 58 : 186)
         .background(Color.primary.opacity(0.032))
     }
 
@@ -342,6 +385,8 @@ struct MainWorkspaceView: View {
         switch workspace.activeTab {
         case .search, .translate:
             SearchView(viewModel: searchViewModel, focusToken: $workspace.focusToken)
+        case .viewer:
+            ImageViewerView(viewModel: imageViewerViewModel)
         case .capture:
             CaptureStudioView(viewModel: captureViewModel)
         case .recorder:
@@ -363,8 +408,37 @@ struct MainWorkspaceView: View {
     }
 }
 
-/// Native AppKit drag region so users can smoothly drag the window by its sidebar header
-/// even on Studio tabs where `isMovableByWindowBackground` is disabled to protect canvas drawing.
+/// Consistent warm cream-gold QuickFind brand emblem matching AppIcon.icns.
+struct QuickFindBrandEmblem: View {
+    var size: CGFloat = 22
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+                .fill(
+                    LinearGradient(
+                        colors: [
+                            Color(red: 0.97, green: 0.94, blue: 0.85),
+                            Color(red: 0.88, green: 0.81, blue: 0.63)
+                        ],
+                        startPoint: .topLeading,
+                        endPoint: .bottomTrailing
+                    )
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: size * 0.24, style: .continuous)
+                        .stroke(Color(red: 0.65, green: 0.52, blue: 0.22).opacity(0.4), lineWidth: 0.8)
+                )
+            Image(systemName: "magnifyingglass")
+                .font(.system(size: size * 0.54, weight: .bold))
+                .foregroundStyle(Color(red: 0.24, green: 0.20, blue: 0.13))
+        }
+        .frame(width: size, height: size)
+    }
+}
+
+/// Native AppKit drag region for the top titlebar so users can drag the window smoothly on any tab
+/// while keeping canvas drawing & trim handles completely protected from window dragging.
 private struct WindowDragHandle: NSViewRepresentable {
     func makeNSView(context: Context) -> NSView {
         WindowDragNSView()
@@ -375,6 +449,10 @@ private struct WindowDragHandle: NSViewRepresentable {
 
 private final class WindowDragNSView: NSView {
     override func mouseDown(with event: NSEvent) {
+        if event.clickCount == 2 {
+            (window as? FloatingSearchPanel)?.toggleZoomWorkspace()
+            return
+        }
         window?.performDrag(with: event)
     }
 }
