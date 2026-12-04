@@ -30,6 +30,7 @@ public final class CleanerViewModel: ObservableObject {
     @Published public var diskSpace: DiskSpaceInfo = .current()
     @Published public var permanentDelete: Bool = true
     @Published public var statusMessage: String?
+    @Published public private(set) var hasFullDiskAccess: Bool = DiskCleanerEngine.hasFullDiskAccess()
 
     // Tab 1: Junk Scan
     @Published public var selectedCategory: CleanCategory = .all
@@ -60,9 +61,31 @@ public final class CleanerViewModel: ObservableObject {
     }
 
     public func onAppear() {
+        refreshPermissions()
         refreshDiskSpace()
         if junkItems.isEmpty && !isScanningJunk {
             scanJunk()
+        }
+    }
+
+    public func refreshPermissions() {
+        hasFullDiskAccess = DiskCleanerEngine.hasFullDiskAccess()
+    }
+
+    public func openFullDiskAccessSettings() {
+        DiskCleanerEngine.openFullDiskAccessSettings()
+    }
+
+    public func recheckFullDiskAccessAndRescan() {
+        refreshPermissions()
+        if hasFullDiskAccess {
+            scanJunk()
+            if !installedApps.isEmpty {
+                scanAppsIfNeeded(force: true)
+            }
+            statusMessage = "已获得完全磁盘访问权限，正在全量静默扫描（不再弹出允许提示）…"
+        } else {
+            statusMessage = "尚未检测到完全磁盘访问权限（请在系统设置开启 QuickFind 后，完全退出并重启 QuickFind 生效）"
         }
     }
 
