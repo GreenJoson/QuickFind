@@ -12,7 +12,7 @@ public struct FileEntry: Identifiable, Hashable, Sendable {
     public let modifiedAt: TimeInterval
 
     public var id: String { path }
-    public var isApplication: Bool { lowerName.hasSuffix(".app") }
+    public var isApplication: Bool { isDirectory && lowerName.hasSuffix(".app") }
 
     public init(
         path: String,

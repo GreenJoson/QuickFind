@@ -316,14 +316,12 @@ final class BatchImageAndCheckpointTests: XCTestCase {
         wait(for: [scanDone], timeout: 5.0)
         idx1.flushCacheSynchronously()
 
-        let binURL = cacheDir.appendingPathComponent("index_v1.bin")
-        let metaURL = cacheDir.appendingPathComponent("index_meta.json")
+        let binURL = cacheDir.appendingPathComponent("index_v2.bin")
         XCTAssertTrue(FileManager.default.fileExists(atPath: binURL.path))
-        XCTAssertTrue(FileManager.default.fileExists(atPath: metaURL.path))
 
-        // Corrupt/truncate index_v1.bin and ensure a fresh FileIndex rejects truncated data and cleanly rebuilds
+        // Corrupt/truncate index_v2.bin and ensure a fresh FileIndex rejects truncated data and cleanly rebuilds
         var binData = try Data(contentsOf: binURL)
-        if binData.count > 12 {
+        if binData.count > 16 {
             binData.removeLast(5)
             try binData.write(to: binURL)
         }

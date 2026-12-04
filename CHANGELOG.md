@@ -9,7 +9,8 @@
 ### 新增功能 / Added
 - **应用程序优先搜索与一键启动**：自动索引 `/Applications`、`/System/Applications` 与 `~/Applications`（支持中英文应用名如 `WeChat`/`微信`、`Antigravity`），匹配到的应用程序以「应用」标签自动置顶排序，回车秒开。
 - **多厂商 AI 翻译中心**：支持 **Groq（极速低价/免费额度）**、**DeepSeek**、**硅基流动 SiliconFlow**、**通义千问 DashScope**、**智谱清言 GLM**、**Kimi (Moonshot)**、**豆包火山方舟**、**OpenRouter**、**OpenAI**、**Google Gemini**、**Ollama 本地离线模型**与**自定义 OpenAI 兼容中转站**；支持一键填入常用/低价模型与多厂商并发对照翻译。
-- **多语言界面支持**：新增 **跟随系统 / 简体中文 / English / 繁體中文 / 日本語** 界面语言，在「偏好设置 → 常规」中即时切换无需重启，并在 `Info.plist` 声明 `CFBundleLocalizations`。
+- **多语言界面支持（主导航与设置核心框架）**：新增 **跟随系统 / 简体中文 / English / 繁體中文 / 日本語** 界面语言切换（在「偏好设置 → 常规」即时切换无需重启，并在 `Info.plist` 声明 `CFBundleLocalizations`；目前已覆盖主侧边栏导航、快捷操作与设置核心页签，后续版本继续补全各子面板细节文案）。
+- **AI API Key 迁移至 macOS Keychain**：多厂商 API 凭据加密存储在系统钥匙串，强制远程接口使用 HTTPS（仅本机回环 Ollama 允许 HTTP），杜绝明文落盘与空地址误发凭据。
 - **FSEvents 断点增量续扫**：持久化内核事件检查点与条目数校验，重启 QuickFind 时直接从上次事件 ID 增量回放关闭期间的文件变更，彻底告别冷启动重复全量扫描。
 - **看图器快捷键、完整右键菜单与批量工具箱**：
   - 看图预览新增 `⌘C` 复制、`⌘V` 粘贴、`Delete`/`Backspace` 移入废纸篓并自动切下一张、交互式框选裁剪、内联重命名与完整原生右键菜单；

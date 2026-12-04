@@ -744,32 +744,18 @@ public final class DiskCleanerEngine: @unchecked Sendable {
             }
             guard FileManager.default.fileExists(atPath: std) || isSymlinkAtPath(std) else { continue }
 
-            // Special handling for ~/.Trash: must be a real directory (NEVER a symlink) and only emptied when permanent == true
+            // Special handling for ~/.Trash: pin real directory fd with O_NOFOLLOW so a symlink swap can never escape!
             if std == home + "/.Trash" {
                 guard permanent else {
                     errors.append("系统废纸篓仅在「直接永久删除」模式下执行清空")
                     continue
                 }
-                var trashStat = stat()
-                guard lstat(std, &trashStat) == 0, (trashStat.st_mode & S_IFMT) == S_IFDIR else {
-                    errors.append("已拦截异常的废纸篓路径（非真实目录）")
-                    continue
-                }
-                if let items = try? FileManager.default.contentsOfDirectory(atPath: std) {
-                    var failedCount = 0
-                    for sub in items {
-                        do {
-                            try FileManager.default.removeItem(atPath: std + "/" + sub)
-                        } catch {
-                            failedCount += 1
-                        }
-                    }
-                    if failedCount == 0 {
-                        removed.append(std)
-                        freed += target.estimatedBytes
-                    } else {
-                        errors.append("系统废纸篓有 \(failedCount) 项因权限或占用未能清空")
-                    }
+                let trashErr = emptyTrashPinnedFD(trashPath: std)
+                if let trashErr {
+                    errors.append(trashErr)
+                } else {
+                    removed.append(std)
+                    freed += target.estimatedBytes
                 }
                 continue
             }
@@ -817,10 +803,13 @@ public final class DiskCleanerEngine: @unchecked Sendable {
                     removed.append(std)
                     freed += target.estimatedBytes
                     if target.recreateEmptyDir {
-                        try? FileManager.default.createDirectory(atPath: std, withIntermediateDirectories: true)
+                        do {
+                            try FileManager.default.createDirectory(atPath: std, withIntermediateDirectories: true)
+                        } catch {
+                            errors.append("\((std as NSString).lastPathComponent)：已清空但重建空目录失败（\(error.localizedDescription)）")
+                        }
                     }
                 } else if target.recreateEmptyDir {
-                    // Partial child-cleanup case already logged errors above; still count partial clean only if no errors
                     if errors.isEmpty {
                         removed.append(std)
                         freed += target.estimatedBytes
@@ -851,7 +840,11 @@ public final class DiskCleanerEngine: @unchecked Sendable {
                     removed.append(item.stdPath)
                     freed += item.estimatedBytes
                     if item.recreateEmptyDir {
-                        try? FileManager.default.createDirectory(atPath: item.stdPath, withIntermediateDirectories: true)
+                        do {
+                            try FileManager.default.createDirectory(atPath: item.stdPath, withIntermediateDirectories: true)
+                        } catch {
+                            errors.append("\((item.stdPath as NSString).lastPathComponent)：已删除但重建空目录失败（\(error.localizedDescription)）")
+                        }
                     }
                 } else {
                     let reason = privError ?? item.originalError
@@ -861,6 +854,75 @@ public final class DiskCleanerEngine: @unchecked Sendable {
         }
 
         return CleanExecutionSummary(removedPaths: removed, freedBytes: freed, errors: errors)
+    }
+
+    /// Empties `~/.Trash` using an `O_DIRECTORY | O_NOFOLLOW` pinned directory descriptor and `unlinkat`,
+    /// eliminating path-based symlink TOCTOU races and accurately reporting enumeration/removal failures.
+    private func emptyTrashPinnedFD(trashPath: String) -> String? {
+        let fd = open(trashPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard fd >= 0 else {
+            if errno == ELOOP || errno == ENOTDIR {
+                return "已拦截异常的废纸篓路径（非真实目录）"
+            }
+            return "无法打开系统废纸篓（\(String(cString: strerror(errno)))）"
+        }
+        guard let dir = fdopendir(fd) else {
+            let err = errno
+            close(fd)
+            return "无法读取系统废纸篓内容（\(String(cString: strerror(err)))）"
+        }
+        defer { closedir(dir) }
+
+        let dirFD = dirfd(dir)
+        var failedCount = 0
+        while let ent = readdir(dir) {
+            let name = withUnsafePointer(to: &ent.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(ent.pointee.d_namlen) + 1) {
+                    String(cString: $0)
+                }
+            }
+            if name == "." || name == ".." { continue }
+            if !removeRelativeEntry(parentFD: dirFD, name: name) {
+                failedCount += 1
+            }
+        }
+        if failedCount > 0 {
+            return "系统废纸篓有 \(failedCount) 项因权限或占用未能清空"
+        }
+        return nil
+    }
+
+    private func removeRelativeEntry(parentFD: Int32, name: String) -> Bool {
+        var st = stat()
+        guard fstatat(parentFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+            return errno == ENOENT
+        }
+        if (st.st_mode & S_IFMT) == S_IFDIR {
+            let childFD = openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard childFD >= 0 else { return false }
+            guard let subDir = fdopendir(childFD) else {
+                close(childFD)
+                return false
+            }
+            let subFD = dirfd(subDir)
+            var allOk = true
+            while let ent = readdir(subDir) {
+                let childName = withUnsafePointer(to: &ent.pointee.d_name) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: Int(ent.pointee.d_namlen) + 1) {
+                        String(cString: $0)
+                    }
+                }
+                if childName == "." || childName == ".." { continue }
+                if !removeRelativeEntry(parentFD: subFD, name: childName) {
+                    allOk = false
+                }
+            }
+            closedir(subDir)
+            guard allOk else { return false }
+            return unlinkat(parentFD, name, AT_REMOVEDIR) == 0
+        } else {
+            return unlinkat(parentFD, name, 0) == 0
+        }
     }
 
     private func isSymlinkAtPath(_ path: String) -> Bool {
@@ -906,39 +968,51 @@ public final class DiskCleanerEngine: @unchecked Sendable {
         let safeCandidates = candidates.filter { isEligibleForPrivilegedAppRemoval($0.stdPath) }
         guard !safeCandidates.isEmpty else { return "路径未通过安全校验" }
 
-        // If Trash mode, verify ~/.Trash is an existing real directory (not a symlink) BEFORE elevating
+        // Capture exact (dev:ino) of /Applications and ~/.Trash BEFORE privilege elevation so the privileged script
+        // verifies non-symlink identity AND uses an atomic `mkdir` staging directory (POSIX O_EXCL) when moving to Trash!
+        var appsSt = stat()
+        guard lstat("/Applications", &appsSt) == 0, (appsSt.st_mode & S_IFMT) == S_IFDIR else {
+            return "无法校验 /Applications 目录身份"
+        }
+        let expectedAppsId = "\(appsSt.st_dev):\(appsSt.st_ino)"
+
         let trashPath = home + "/.Trash"
+        var expectedTrashId = ""
         if !permanent {
             var trashSt = stat()
             guard lstat(trashPath, &trashSt) == 0, (trashSt.st_mode & S_IFMT) == S_IFDIR else {
                 return "无法安全访问用户废纸篓，请切换为「直接永久删除」后重试"
             }
+            expectedTrashId = "\(trashSt.st_dev):\(trashSt.st_ino)"
         }
 
         let trashQuoted = Self.shellSingleQuote(trashPath)
+        let uid = getuid()
+        let gid = getgid()
         var steps: [String] = [
-            // Guard /Applications itself is a real directory, not a symlink
-            "[ -d '/Applications' ] && [ ! -L '/Applications' ] || exit 11"
+            // Guard /Applications itself is a real directory matching its exact pre-authorized dev:ino
+            "[ -d '/Applications' ] && [ ! -L '/Applications' ] && [ \"$(/usr/bin/stat -f '%d:%i' '/Applications' 2>/dev/null)\" = '\(expectedAppsId)' ] || exit 11"
         ]
         if !permanent {
-            steps.append("[ -d \(trashQuoted) ] && [ ! -L \(trashQuoted) ] || exit 12")
+            steps.append(
+                "[ -d \(trashQuoted) ] && [ ! -L \(trashQuoted) ] && [ \"$(/usr/bin/stat -f '%d:%i' -- \(trashQuoted) 2>/dev/null)\" = '\(expectedTrashId)' ] || exit 12"
+            )
         }
 
         for item in safeCandidates {
             let src = Self.shellSingleQuote(item.stdPath)
             let expectedId = "\(item.dev):\(item.ino)"
-            // Re-verify exact device:inode after Touch ID / password authorization to prevent TOCTOU swaps!
             let checkInode = "CUR_ID=$(/usr/bin/stat -f '%d:%i' -- \(src) 2>/dev/null) && [ \"$CUR_ID\" = '\(expectedId)' ]"
             if permanent {
                 steps.append("\(checkInode) && /bin/rm -rf -- \(src)")
             } else {
                 let baseName = (item.stdPath as NSString).lastPathComponent
-                let uid = UUID().uuidString.prefix(8)
-                let dstUnique = Self.shellSingleQuote("\(trashPath)/\(baseName)_\(uid)")
-                let dstBase = Self.shellSingleQuote("\(trashPath)/\(baseName)")
-                // Never overwrite an existing Trash entry: choose unused destination and move with -n (no-clobber)
+                let stageDir = "\(trashPath)/QuickFind_Trashed_\(UUID().uuidString)"
+                let stageQuoted = Self.shellSingleQuote(stageDir)
+                let dstQuoted = Self.shellSingleQuote("\(stageDir)/\(baseName)")
+                // `mkdir` is POSIX atomic exclusive (O_EXCL): cannot follow a symlink or collide with any existing Trash item!
                 steps.append(
-                    "\(checkInode) && if [ ! -e \(dstBase) ] && [ ! -L \(dstBase) ]; then /bin/mv -n -- \(src) \(dstBase); else /bin/mv -n -- \(src) \(dstUnique); fi"
+                    "\(checkInode) && /bin/mkdir -m 700 -- \(stageQuoted) && /usr/sbin/chown \(uid):\(gid) -- \(stageQuoted) && /bin/mv -n -- \(src) \(dstQuoted) && [ ! -e \(src) ] && [ -e \(dstQuoted) ]"
                 )
             }
         }

@@ -425,7 +425,16 @@ public final class AppSettings: ObservableObject {
 
     @Published public var aiProviders: [AIProviderProfile] {
         didSet {
-            if let data = try? JSONEncoder().encode(aiProviders) {
+            // Store API keys exclusively in macOS Keychain; strip keys before serializing metadata to UserDefaults!
+            var sanitized: [AIProviderProfile] = []
+            sanitized.reserveCapacity(aiProviders.count)
+            for p in aiProviders {
+                AIKeychainStore.saveKey(p.apiKey, for: p.id)
+                var copy = p
+                copy.apiKey = ""
+                sanitized.append(copy)
+            }
+            if let data = try? JSONEncoder().encode(sanitized) {
                 defaults.set(data, forKey: Keys.aiProvidersJSON)
             }
         }
@@ -676,22 +685,59 @@ public final class AppSettings: ObservableObject {
         legacyModel: String
     ) -> [AIProviderProfile] {
         let defaultsList = AIProviderProfile.defaultProfiles()
+        var merged: [AIProviderProfile]
+        var migratedAnyPlaintext = false
+
         if let raw = defaults.data(forKey: Keys.aiProvidersJSON),
            let saved = try? JSONDecoder().decode([AIProviderProfile].self, from: raw),
            !saved.isEmpty {
-            // Merge any newly added built-in presets while preserving user's saved keys & order
             let savedById = Dictionary(uniqueKeysWithValues: saved.map { ($0.id, $0) })
-            return defaultsList.map { preset in savedById[preset.id] ?? preset }
+            merged = defaultsList.map { preset in
+                var item = savedById[preset.id] ?? preset
+                // Migrate any legacy plaintext key out of UserDefaults JSON into Keychain
+                if !item.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if AIKeychainStore.saveKey(item.apiKey, for: item.id) {
+                        migratedAnyPlaintext = true
+                    }
+                } else if let kcKey = AIKeychainStore.loadKey(for: item.id) {
+                    item.apiKey = kcKey
+                }
+                return item
+            }
+        } else {
+            merged = defaultsList.map { profile in
+                var item = profile
+                if item.id == "deepseek" {
+                    item.enabled = legacyEnableDeepSeek
+                    if !legacyBaseURL.isEmpty { item.baseURL = legacyBaseURL }
+                    if !legacyModel.isEmpty { item.model = legacyModel }
+                    if !legacyKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        item.apiKey = legacyKey
+                        if AIKeychainStore.saveKey(legacyKey, for: "deepseek") {
+                            migratedAnyPlaintext = true
+                        }
+                    }
+                }
+                if item.apiKey.isEmpty, let kcKey = AIKeychainStore.loadKey(for: item.id) {
+                    item.apiKey = kcKey
+                }
+                return item
+            }
         }
-        return defaultsList.map { profile in
-            guard profile.id == "deepseek" else { return profile }
-            var migrated = profile
-            migrated.enabled = legacyEnableDeepSeek
-            migrated.apiKey = legacyKey
-            if !legacyBaseURL.isEmpty { migrated.baseURL = legacyBaseURL }
-            if !legacyModel.isEmpty { migrated.model = legacyModel }
-            return migrated
+
+        // Scrub legacy plaintext keys from UserDefaults once safely persisted in Keychain!
+        if migratedAnyPlaintext {
+            defaults.removeObject(forKey: Keys.deepseekApiKey)
+            let scrubbed = merged.map { p -> AIProviderProfile in
+                var copy = p
+                copy.apiKey = ""
+                return copy
+            }
+            if let data = try? JSONEncoder().encode(scrubbed) {
+                defaults.set(data, forKey: Keys.aiProvidersJSON)
+            }
         }
+        return merged
     }
 
     public func snapshotTranslationConfig() -> TranslationConfig {

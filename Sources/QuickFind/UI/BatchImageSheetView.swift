@@ -91,6 +91,7 @@ struct BatchImageSheetView: View {
             refreshSampleImageDimensions()
         }
         .onDisappear {
+            activeBatchID = nil
             batchTask?.cancel()
         }
     }
@@ -782,16 +783,23 @@ struct BatchImageSheetView: View {
         guard !isUpdatingDimensionField else { return }
         let trimmed = newVal.trimmingCharacters(in: .whitespacesAndNewlines)
         compressConfig.resize.anchorAxis = .width
-        guard let w = Int(trimmed), w >= 1 else {
+        guard let rawW = Int(trimmed), rawW >= 1 else {
             compressConfig.resize.customWidth = nil
             return
         }
-        compressConfig.resize.customWidth = w
+        let clampedW = min(rawW, BatchImageEngine.maxAllowedDimensionPx)
+        compressConfig.resize.customWidth = clampedW
         if compressConfig.resize.lockAspectRatio && sampleOriginalSize.width > 0 {
-            let syncedH = max(1, Int(round(Double(w) * Double(sampleOriginalSize.height) / Double(sampleOriginalSize.width))))
+            let synced = BatchImageEngine.computeTargetSize(
+                originalWidth: sampleOriginalSize.width,
+                originalHeight: sampleOriginalSize.height,
+                config: compressConfig.resize
+            )
             isUpdatingDimensionField = true
-            customHeightText = "\(syncedH)"
-            compressConfig.resize.customHeight = syncedH
+            if clampedW != rawW { customWidthText = "\(synced.width)" }
+            customHeightText = "\(synced.height)"
+            compressConfig.resize.customWidth = synced.width
+            compressConfig.resize.customHeight = synced.height
             isUpdatingDimensionField = false
         }
     }
@@ -800,34 +808,39 @@ struct BatchImageSheetView: View {
         guard !isUpdatingDimensionField else { return }
         let trimmed = newVal.trimmingCharacters(in: .whitespacesAndNewlines)
         compressConfig.resize.anchorAxis = .height
-        guard let h = Int(trimmed), h >= 1 else {
+        guard let rawH = Int(trimmed), rawH >= 1 else {
             compressConfig.resize.customHeight = nil
             return
         }
-        compressConfig.resize.customHeight = h
+        let clampedH = min(rawH, BatchImageEngine.maxAllowedDimensionPx)
+        compressConfig.resize.customHeight = clampedH
         if compressConfig.resize.lockAspectRatio && sampleOriginalSize.height > 0 {
-            let syncedW = max(1, Int(round(Double(h) * Double(sampleOriginalSize.width) / Double(sampleOriginalSize.height))))
+            let synced = BatchImageEngine.computeTargetSize(
+                originalWidth: sampleOriginalSize.width,
+                originalHeight: sampleOriginalSize.height,
+                config: compressConfig.resize
+            )
             isUpdatingDimensionField = true
-            customWidthText = "\(syncedW)"
-            compressConfig.resize.customWidth = syncedW
+            customWidthText = "\(synced.width)"
+            if clampedH != rawH { customHeightText = "\(synced.height)" }
+            compressConfig.resize.customWidth = synced.width
+            compressConfig.resize.customHeight = synced.height
             isUpdatingDimensionField = false
         }
     }
 
     private func recomputeLockedCompanionDimension() {
-        if compressConfig.resize.anchorAxis == .width, let w = compressConfig.resize.customWidth, sampleOriginalSize.width > 0 {
-            let syncedH = max(1, Int(round(Double(w) * Double(sampleOriginalSize.height) / Double(sampleOriginalSize.width))))
-            isUpdatingDimensionField = true
-            customHeightText = "\(syncedH)"
-            compressConfig.resize.customHeight = syncedH
-            isUpdatingDimensionField = false
-        } else if let h = compressConfig.resize.customHeight, sampleOriginalSize.height > 0 {
-            let syncedW = max(1, Int(round(Double(h) * Double(sampleOriginalSize.width) / Double(sampleOriginalSize.height))))
-            isUpdatingDimensionField = true
-            customWidthText = "\(syncedW)"
-            compressConfig.resize.customWidth = syncedW
-            isUpdatingDimensionField = false
-        }
+        let synced = BatchImageEngine.computeTargetSize(
+            originalWidth: sampleOriginalSize.width,
+            originalHeight: sampleOriginalSize.height,
+            config: compressConfig.resize
+        )
+        isUpdatingDimensionField = true
+        customWidthText = "\(synced.width)"
+        customHeightText = "\(synced.height)"
+        compressConfig.resize.customWidth = synced.width
+        compressConfig.resize.customHeight = synced.height
+        isUpdatingDimensionField = false
     }
 
     // MARK: - Batch Runner & File Pickers

@@ -811,16 +811,23 @@ struct ImageViewerView: View {
                                 .onChange(of: singleCustomWidthText) { _, val in
                                     guard !isSyncingSingleDims else { return }
                                     viewModel.exportResizeConfig.anchorAxis = .width
-                                    guard let w = Int(val.trimmingCharacters(in: .whitespaces)), w >= 1 else {
+                                    guard let rawW = Int(val.trimmingCharacters(in: .whitespaces)), rawW >= 1 else {
                                         viewModel.exportResizeConfig.customWidth = nil
                                         return
                                     }
-                                    viewModel.exportResizeConfig.customWidth = w
+                                    let clampedW = min(rawW, BatchImageEngine.maxAllowedDimensionPx)
+                                    viewModel.exportResizeConfig.customWidth = clampedW
                                     if viewModel.exportResizeConfig.lockAspectRatio, let img = viewModel.displayedImage ?? viewModel.rawImage, img.width > 0 {
-                                        let h = max(1, Int(round(Double(w) * Double(img.height) / Double(img.width))))
+                                        let synced = BatchImageEngine.computeTargetSize(
+                                            originalWidth: img.width,
+                                            originalHeight: img.height,
+                                            config: viewModel.exportResizeConfig
+                                        )
                                         isSyncingSingleDims = true
-                                        singleCustomHeightText = "\(h)"
-                                        viewModel.exportResizeConfig.customHeight = h
+                                        if clampedW != rawW { singleCustomWidthText = "\(synced.width)" }
+                                        singleCustomHeightText = "\(synced.height)"
+                                        viewModel.exportResizeConfig.customWidth = synced.width
+                                        viewModel.exportResizeConfig.customHeight = synced.height
                                         isSyncingSingleDims = false
                                     }
                                 }
@@ -832,16 +839,23 @@ struct ImageViewerView: View {
                                 .onChange(of: singleCustomHeightText) { _, val in
                                     guard !isSyncingSingleDims else { return }
                                     viewModel.exportResizeConfig.anchorAxis = .height
-                                    guard let h = Int(val.trimmingCharacters(in: .whitespaces)), h >= 1 else {
+                                    guard let rawH = Int(val.trimmingCharacters(in: .whitespaces)), rawH >= 1 else {
                                         viewModel.exportResizeConfig.customHeight = nil
                                         return
                                     }
-                                    viewModel.exportResizeConfig.customHeight = h
+                                    let clampedH = min(rawH, BatchImageEngine.maxAllowedDimensionPx)
+                                    viewModel.exportResizeConfig.customHeight = clampedH
                                     if viewModel.exportResizeConfig.lockAspectRatio, let img = viewModel.displayedImage ?? viewModel.rawImage, img.height > 0 {
-                                        let w = max(1, Int(round(Double(h) * Double(img.width) / Double(img.height))))
+                                        let synced = BatchImageEngine.computeTargetSize(
+                                            originalWidth: img.width,
+                                            originalHeight: img.height,
+                                            config: viewModel.exportResizeConfig
+                                        )
                                         isSyncingSingleDims = true
-                                        singleCustomWidthText = "\(w)"
-                                        viewModel.exportResizeConfig.customWidth = w
+                                        singleCustomWidthText = "\(synced.width)"
+                                        if clampedH != rawH { singleCustomHeightText = "\(synced.height)" }
+                                        viewModel.exportResizeConfig.customWidth = synced.width
+                                        viewModel.exportResizeConfig.customHeight = synced.height
                                         isSyncingSingleDims = false
                                     }
                                 }
@@ -852,19 +866,17 @@ struct ImageViewerView: View {
                             .font(.system(size: 11.5))
                             .onChange(of: viewModel.exportResizeConfig.lockAspectRatio) { _, locked in
                                 guard locked, let img = viewModel.displayedImage ?? viewModel.rawImage, img.width > 0, img.height > 0 else { return }
-                                if viewModel.exportResizeConfig.anchorAxis == .width, let w = viewModel.exportResizeConfig.customWidth {
-                                    let h = max(1, Int(round(Double(w) * Double(img.height) / Double(img.width))))
-                                    isSyncingSingleDims = true
-                                    singleCustomHeightText = "\(h)"
-                                    viewModel.exportResizeConfig.customHeight = h
-                                    isSyncingSingleDims = false
-                                } else if let h = viewModel.exportResizeConfig.customHeight {
-                                    let w = max(1, Int(round(Double(h) * Double(img.width) / Double(img.height))))
-                                    isSyncingSingleDims = true
-                                    singleCustomWidthText = "\(w)"
-                                    viewModel.exportResizeConfig.customWidth = w
-                                    isSyncingSingleDims = false
-                                }
+                                let synced = BatchImageEngine.computeTargetSize(
+                                    originalWidth: img.width,
+                                    originalHeight: img.height,
+                                    config: viewModel.exportResizeConfig
+                                )
+                                isSyncingSingleDims = true
+                                singleCustomWidthText = "\(synced.width)"
+                                singleCustomHeightText = "\(synced.height)"
+                                viewModel.exportResizeConfig.customWidth = synced.width
+                                viewModel.exportResizeConfig.customHeight = synced.height
+                                isSyncingSingleDims = false
                             }
                     }
                 }

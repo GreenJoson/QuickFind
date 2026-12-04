@@ -107,10 +107,10 @@ public struct AIProviderPreset: Identifiable, Hashable, Codable, Sendable {
             id: "qwen",
             name: "通义千问 DashScope（阿里云）",
             shortName: "通义千问",
-            tagline: "阿里云百炼官方 OpenAI 兼容接口，支持专用翻译模型 qwen-mt-turbo",
+            tagline: "阿里云百炼官方 OpenAI 兼容接口，中文语境与技术词汇精准",
             defaultBaseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
             defaultModel: "qwen-turbo",
-            recommendedModels: ["qwen-turbo", "qwen-mt-turbo", "qwen-plus"],
+            recommendedModels: ["qwen-turbo", "qwen-plus", "qwen-long"],
             requiresApiKey: true,
             badgeColorName: "blue"
         ),
@@ -487,12 +487,33 @@ public final class TranslationService: @unchecked Sendable {
             )
         }
 
-        let trimmedBase = provider.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        let endpointString = trimmedBase.hasSuffix("/chat/completions")
-            ? trimmedBase
-            : "\(trimmedBase.isEmpty ? "https://api.deepseek.com" : trimmedBase)/chat/completions"
+        let rawBase = provider.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        // Never fall back an empty Base URL to another vendor (prevents leaking one vendor's API Key to DeepSeek!)
+        let resolvedBase: String
+        if !rawBase.isEmpty {
+            resolvedBase = rawBase
+        } else if provider.id != "custom", let presetBase = AIProviderPreset.preset(for: provider.id)?.defaultBaseURL, !presetBase.isEmpty {
+            resolvedBase = presetBase.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        } else {
+            return TranslationResult(
+                engine: .deepseek,
+                providerTitle: badgeTitle,
+                uniqueId: uid,
+                text: "",
+                targetLang: target.rawValue,
+                elapsedMs: 0,
+                error: "请先填写 \(provider.name) 的 Base URL"
+            )
+        }
 
-        guard let url = URL(string: endpointString) else {
+        let endpointString = resolvedBase.hasSuffix("/chat/completions")
+            ? resolvedBase
+            : "\(resolvedBase)/chat/completions"
+
+        guard let url = URL(string: endpointString),
+              let scheme = url.scheme?.lowercased(),
+              let host = url.host?.lowercased(),
+              !host.isEmpty else {
             return TranslationResult(
                 engine: .deepseek,
                 providerTitle: badgeTitle,
@@ -501,6 +522,19 @@ public final class TranslationService: @unchecked Sendable {
                 targetLang: target.rawValue,
                 elapsedMs: 0,
                 error: "\(provider.name) Base URL 格式无效"
+            )
+        }
+
+        let isLoopbackHost = (host == "127.0.0.1" || host == "localhost" || host == "::1")
+        if scheme != "https" && !(scheme == "http" && isLoopbackHost) {
+            return TranslationResult(
+                engine: .deepseek,
+                providerTitle: badgeTitle,
+                uniqueId: uid,
+                text: "",
+                targetLang: target.rawValue,
+                elapsedMs: 0,
+                error: "为保护 API Key 安全，远程接口必须使用 HTTPS（仅本机 127.0.0.1 / localhost 允许 HTTP）"
             )
         }
 
