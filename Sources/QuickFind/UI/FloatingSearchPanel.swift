@@ -9,18 +9,26 @@ final class QuickLookPreviewItem: NSObject, QLPreviewItem {
     }
 }
 
-/// Uses `NSWindow` (instead of `NSPanel`) so macOS Input Method Kit (Chinese Pinyin / CJK IME)
-/// attaches cleanly and reliably whenever the search box becomes key.
+/// Unified translucent workspace window using `NSWindow` (instead of `NSPanel`) so macOS Input Method Kit
+/// (Chinese Pinyin / CJK IME) attaches reliably on Search/Translate tabs, while Studio tabs (Capture /
+/// Recorder / Cleaner / Settings) behave like a full resizable macOS workspace with native sheets/panels.
 final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     private var quickLookURL: URL?
     private weak var previousApp: NSRunningApplication?
+
+    var shouldAutoDismissOnResignKey: Bool = true
+    var preferredSize: CGSize = WorkspaceTab.search.preferredWindowSize
+
     var onDismissed: (() -> Void)?
     var onDidBecomeKey: (() -> Void)?
+    var onSelectTab: ((WorkspaceTab) -> Void)?
+    var onToggleSidebar: (() -> Void)?
 
     init(contentView: NSView) {
+        let initialSize = WorkspaceTab.search.preferredWindowSize
         super.init(
-            contentRect: NSRect(x: 0, y: 0, width: 760, height: 540),
-            styleMask: [.titled, .fullSizeContentView],
+            contentRect: NSRect(origin: .zero, size: initialSize),
+            styleMask: [.titled, .fullSizeContentView, .resizable],
             backing: .buffered,
             defer: false
         )
@@ -31,7 +39,7 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
         self.standardWindowButton(.miniaturizeButton)?.isHidden = true
         self.standardWindowButton(.zoomButton)?.isHidden = true
 
-        // Float above normal windows, fullscreen apps, and other utility overlays
+        self.minSize = NSSize(width: 780, height: 500)
         self.level = .popUpMenu
         self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         self.backgroundColor = .clear
@@ -51,7 +59,24 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
         onDidBecomeKey?()
     }
 
-    func presentOnActiveScreen() {
+    func applyWindowStyle(for tab: WorkspaceTab, animateResize: Bool = true) {
+        shouldAutoDismissOnResignKey = tab.autoDismissesOnResignKey
+        preferredSize = tab.preferredWindowSize
+
+        // Quick Spotlight tabs float above fullscreen apps; Studio tabs use normal level so Save/Open/Color panels stay on top
+        self.level = tab.autoDismissesOnResignKey ? .popUpMenu : .normal
+
+        guard isVisible else { return }
+        resizeKeepingCentered(to: tab.preferredWindowSize, animate: animateResize)
+    }
+
+    func presentOnActiveScreen(for tab: WorkspaceTab? = nil) {
+        if let tab = tab {
+            shouldAutoDismissOnResignKey = tab.autoDismissesOnResignKey
+            preferredSize = tab.preferredWindowSize
+            self.level = tab.autoDismissesOnResignKey ? .popUpMenu : .normal
+        }
+
         if let front = NSWorkspace.shared.frontmostApplication,
            front.bundleIdentifier != Bundle.main.bundleIdentifier {
             previousApp = front
@@ -61,18 +86,41 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
         let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) }) ?? NSScreen.main
 
         if let visibleFrame = screen?.visibleFrame {
-            let panelWidth: CGFloat = 760
-            let panelHeight: CGFloat = 540
-            let originX = visibleFrame.midX - panelWidth / 2
-            let originY = visibleFrame.maxY - panelHeight - visibleFrame.height * 0.13
-            setFrame(NSRect(x: originX, y: originY, width: panelWidth, height: panelHeight), display: true)
+            let w = min(preferredSize.width, visibleFrame.width - 32)
+            let h = min(preferredSize.height, visibleFrame.height - 40)
+            let originX = visibleFrame.midX - w / 2
+            let originY: CGFloat
+            if shouldAutoDismissOnResignKey {
+                originY = max(visibleFrame.minY + 20, visibleFrame.maxY - h - visibleFrame.height * 0.11)
+            } else {
+                originY = visibleFrame.midY - h / 2
+            }
+            setFrame(NSRect(x: originX, y: originY, width: w, height: h), display: true)
         }
 
-        // Force-activate from background so the window truly becomes key and Chinese IME attaches
         NSApp.activate(ignoringOtherApps: true)
         makeKeyAndOrderFront(nil)
         makeMain()
-        orderFrontRegardless()
+        if shouldAutoDismissOnResignKey {
+            orderFrontRegardless()
+        }
+    }
+
+    private func resizeKeepingCentered(to targetSize: CGSize, animate: Bool) {
+        let screen = self.screen ?? NSScreen.main
+        let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
+        let w = min(targetSize.width, vf.width - 32)
+        let h = min(targetSize.height, vf.height - 40)
+
+        var newX = frame.midX - w / 2
+        var newY = frame.maxY - h
+        newX = max(vf.minX + 16, min(vf.maxX - w - 16, newX))
+        newY = max(vf.minY + 16, min(vf.maxY - h - 16, newY))
+
+        let newFrame = NSRect(x: newX, y: newY, width: w, height: h)
+        if abs(newFrame.width - frame.width) > 2 || abs(newFrame.height - frame.height) > 2 {
+            setFrame(newFrame, display: true, animate: animate)
+        }
     }
 
     func dismissPanel(restorePreviousApp: Bool = false) {
@@ -89,15 +137,47 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
 
     override func resignKey() {
         super.resignKey()
+        guard shouldAutoDismissOnResignKey else { return }
         if let ql = QLPreviewPanel.shared(), ql.isVisible {
             return
         }
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, self.isVisible else { return }
+            guard let self = self, self.isVisible, self.shouldAutoDismissOnResignKey else { return }
             if !self.isKeyWindow && !NSApp.isActive {
                 self.dismissPanel(restorePreviousApp: false)
             }
         }
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
+        let chars = event.charactersIgnoringModifiers?.lowercased()
+
+        // ⌘ + \ toggles collapsible sidebar
+        if flags == .command && chars == "\\" {
+            onToggleSidebar?()
+            return true
+        }
+
+        // ⌘ + , opens Settings tab
+        if flags == .command && chars == "," {
+            onSelectTab?(.settings)
+            return true
+        }
+
+        // ⌃ + 1..5 switches primary sidebar tabs without colliding with ⌘1..5 translation copy
+        if flags == .control {
+            switch chars {
+            case "1": onSelectTab?(.search); return true
+            case "2": onSelectTab?(.translate); return true
+            case "3": onSelectTab?(.capture); return true
+            case "4": onSelectTab?(.recorder); return true
+            case "5": onSelectTab?(.cleaner); return true
+            default: break
+            }
+        }
+
+        return super.performKeyEquivalent(with: event)
     }
 
     func toggleQuickLook(for url: URL) {

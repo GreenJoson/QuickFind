@@ -29,9 +29,14 @@ struct SettingsView: View {
                 .tabItem {
                     Label("翻译", systemImage: "character.book.closed")
                 }
+
+            captureAndRecorderTab
+                .tabItem {
+                    Label("截图与录屏", systemImage: "camera.viewfinder")
+                }
         }
-        .frame(width: 540, height: 420)
-        .padding(12)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(14)
     }
 
     // MARK: - General Tab
@@ -48,6 +53,27 @@ struct SettingsView: View {
 
                 Picker("直接翻译快捷键", selection: $settings.translateHotkeyPresetId) {
                     ForEach(HotkeyPreset.allTranslatePresets) { preset in
+                        Text(preset.label).tag(preset.id)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                Picker("局部截图快捷键", selection: $settings.regionCaptureHotkeyPresetId) {
+                    ForEach(HotkeyPreset.allRegionCapturePresets) { preset in
+                        Text(preset.label).tag(preset.id)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                Picker("全屏截图快捷键", selection: $settings.fullCaptureHotkeyPresetId) {
+                    ForEach(HotkeyPreset.allFullCapturePresets) { preset in
+                        Text(preset.label).tag(preset.id)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                Picker("桌面录屏快捷键", selection: $settings.screenRecordHotkeyPresetId) {
+                    ForEach(HotkeyPreset.allScreenRecordPresets) { preset in
                         Text(preset.label).tag(preset.id)
                     }
                 }
@@ -270,6 +296,94 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+    }
+
+    // MARK: - Capture & Recorder Tab
+
+    private var captureAndRecorderTab: some View {
+        Form {
+            Section("截图与录屏默认存放位置") {
+                HStack {
+                    Text(settings.captureSaveDirectory)
+                        .font(.system(.body, design: .monospaced))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer()
+                    Button("选择目录…") {
+                        pickCaptureDirectory()
+                    }
+                    Button("打开目录") {
+                        let url = settings.ensureCaptureSaveDirectoryExists()
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+            }
+
+            Section("截图默认行为") {
+                Toggle("截图后自动复制到剪贴板（推荐）", isOn: $settings.captureAutoCopyToClipboard)
+                Toggle("截图后同时自动保存到默认目录", isOn: $settings.captureAutoSaveToFolder)
+
+                Picker("默认保存图片格式", selection: $settings.captureDefaultFormat) {
+                    ForEach(ImageExportFormat.allCases) { fmt in
+                        Text(fmt.displayName).tag(fmt.rawValue)
+                    }
+                }
+                .pickerStyle(.segmented)
+
+                Toggle("默认启用图片压缩", isOn: $settings.captureCompressionEnabled)
+
+                if settings.captureCompressionEnabled {
+                    HStack {
+                        Text("默认画质：\(Int(settings.captureCompressionQuality * 100))%")
+                        Slider(value: $settings.captureCompressionQuality, in: 0.25...0.95, step: 0.05)
+                    }
+                }
+
+                TextField("默认水印文字", text: $settings.captureWatermarkText)
+            }
+
+            Section("桌面录屏默认配置") {
+                Picker("录制帧率", selection: $settings.recordingFPS) {
+                    Text("24 FPS（省体积）").tag(24)
+                    Text("30 FPS（推荐）").tag(30)
+                    Text("60 FPS（高流畅）").tag(60)
+                }
+                .pickerStyle(.segmented)
+
+                Toggle("录制系统音频", isOn: $settings.recordingCaptureSystemAudio)
+                if #available(macOS 15.0, *) {
+                    Toggle("同时录制麦克风人声", isOn: $settings.recordingCaptureMicrophone)
+                }
+
+                Picker("默认 MP4 导出画质", selection: $settings.recordingExportPreset) {
+                    ForEach(VideoExportPreset.allCases) { preset in
+                        Text(preset.displayName).tag(preset.rawValue)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                HStack {
+                    Text("屏幕录制权限")
+                    Spacer()
+                    Button("打开系统屏幕录制设置") {
+                        ScreenCaptureService.openScreenRecordingSettings()
+                    }
+                }
+            }
+        }
+        .formStyle(.grouped)
+    }
+
+    private func pickCaptureDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.directoryURL = settings.ensureCaptureSaveDirectoryExists()
+        panel.prompt = "设为默认保存目录"
+        if panel.runModal() == .OK, let url = panel.url {
+            settings.captureSaveDirectory = url.path
+        }
     }
 
     private func pickFolder() {

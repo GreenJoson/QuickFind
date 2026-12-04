@@ -19,7 +19,9 @@ let package = Package(
                 .linkedFramework("Quartz"),
                 .linkedFramework("CoreServices"),
                 .linkedFramework("ServiceManagement"),
-                .linkedFramework("AVFoundation")
+                .linkedFramework("AVFoundation"),
+                .linkedFramework("AVKit"),
+                .linkedFramework("ScreenCaptureKit")
             ]
         ),
         .testTarget(

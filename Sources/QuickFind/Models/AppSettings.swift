@@ -130,6 +130,95 @@ public struct HotkeyPreset: Identifiable, Hashable, Codable {
         isDisabled: true
     )
 
+    // --- Screenshot & Screen Recording Presets ---
+
+    public static let optionA = HotkeyPreset(
+        id: "option-a",
+        label: "Option + A (⌥ + A)",
+        keyCode: UInt32(kVK_ANSI_A),
+        modifiers: UInt32(optionKey)
+    )
+
+    public static let commandOptionA = HotkeyPreset(
+        id: "cmd-option-a",
+        label: "Command + Option + A (⌘ + ⌥ + A)",
+        keyCode: UInt32(kVK_ANSI_A),
+        modifiers: UInt32(cmdKey | optionKey)
+    )
+
+    public static let controlShiftA = HotkeyPreset(
+        id: "ctrl-shift-a",
+        label: "Control + Shift + A (⌃ + ⇧ + A)",
+        keyCode: UInt32(kVK_ANSI_A),
+        modifiers: UInt32(controlKey | shiftKey)
+    )
+
+    public static let disabledRegionCapture = HotkeyPreset(
+        id: "region-capture-disabled",
+        label: "关闭局部截图快捷键",
+        keyCode: 0,
+        modifiers: 0,
+        isDisabled: true
+    )
+
+    public static let optionShiftA = HotkeyPreset(
+        id: "option-shift-a",
+        label: "Option + Shift + A (⌥ + ⇧ + A)",
+        keyCode: UInt32(kVK_ANSI_A),
+        modifiers: UInt32(optionKey | shiftKey)
+    )
+
+    public static let commandOptionS = HotkeyPreset(
+        id: "cmd-option-s",
+        label: "Command + Option + S (⌘ + ⌥ + S)",
+        keyCode: UInt32(kVK_ANSI_S),
+        modifiers: UInt32(cmdKey | optionKey)
+    )
+
+    public static let controlShiftS = HotkeyPreset(
+        id: "ctrl-shift-s",
+        label: "Control + Shift + S (⌃ + ⇧ + S)",
+        keyCode: UInt32(kVK_ANSI_S),
+        modifiers: UInt32(controlKey | shiftKey)
+    )
+
+    public static let disabledFullCapture = HotkeyPreset(
+        id: "full-capture-disabled",
+        label: "关闭全屏截图快捷键",
+        keyCode: 0,
+        modifiers: 0,
+        isDisabled: true
+    )
+
+    public static let optionR = HotkeyPreset(
+        id: "option-r",
+        label: "Option + R (⌥ + R)",
+        keyCode: UInt32(kVK_ANSI_R),
+        modifiers: UInt32(optionKey)
+    )
+
+    public static let commandOptionR = HotkeyPreset(
+        id: "cmd-option-r",
+        label: "Command + Option + R (⌘ + ⌥ + R)",
+        keyCode: UInt32(kVK_ANSI_R),
+        modifiers: UInt32(cmdKey | optionKey)
+    )
+
+    public static let controlShiftR = HotkeyPreset(
+        id: "ctrl-shift-r",
+        label: "Control + Shift + R (⌃ + ⇧ + R)",
+        keyCode: UInt32(kVK_ANSI_R),
+        modifiers: UInt32(controlKey | shiftKey)
+    )
+
+    public static let disabledScreenRecord = HotkeyPreset(
+        id: "screen-record-disabled",
+        label: "关闭桌面录屏快捷键",
+        keyCode: 0,
+        modifiers: 0,
+        isDisabled: true
+    )
+
     public static let allPresets: [HotkeyPreset] = [
         .doubleLeftCommand,
         .longPressLeftCommand,
@@ -147,6 +236,27 @@ public struct HotkeyPreset: Identifiable, Hashable, Codable {
         .commandOptionT,
         .controlT,
         .disabledTranslateHotkey
+    ]
+
+    public static let allRegionCapturePresets: [HotkeyPreset] = [
+        .optionA,
+        .commandOptionA,
+        .controlShiftA,
+        .disabledRegionCapture
+    ]
+
+    public static let allFullCapturePresets: [HotkeyPreset] = [
+        .optionShiftA,
+        .commandOptionS,
+        .controlShiftS,
+        .disabledFullCapture
+    ]
+
+    public static let allScreenRecordPresets: [HotkeyPreset] = [
+        .optionR,
+        .commandOptionR,
+        .controlShiftR,
+        .disabledScreenRecord
     ]
 }
 
@@ -175,6 +285,22 @@ public final class AppSettings: ObservableObject {
         static let enableMyMemory = "qf.tr.enableMyMemory"
         static let enableSystemDict = "qf.tr.enableSystemDict"
         static let defaultsVersion = "qf.defaultsVersion"
+        static let sidebarCollapsed = "qf.ui.sidebarCollapsed"
+        static let regionCaptureHotkeyPresetId = "qf.cap.regionHotkeyPresetId"
+        static let fullCaptureHotkeyPresetId = "qf.cap.fullHotkeyPresetId"
+        static let screenRecordHotkeyPresetId = "qf.rec.hotkeyPresetId"
+        static let captureSaveDirectory = "qf.cap.saveDirectory"
+        static let captureDefaultFormat = "qf.cap.defaultFormat"
+        static let captureAutoCopyToClipboard = "qf.cap.autoCopyClipboard"
+        static let captureAutoSaveToFolder = "qf.cap.autoSaveFolder"
+        static let captureCompressionEnabled = "qf.cap.compressionEnabled"
+        static let captureCompressionQuality = "qf.cap.compressionQuality"
+        static let captureCompressionScale = "qf.cap.compressionScale"
+        static let captureWatermarkText = "qf.cap.watermarkText"
+        static let recordingFPS = "qf.rec.fps"
+        static let recordingCaptureSystemAudio = "qf.rec.captureSystemAudio"
+        static let recordingCaptureMicrophone = "qf.rec.captureMicrophone"
+        static let recordingExportPreset = "qf.rec.exportPreset"
     }
 
     public static let defaultExcludedNames: [String] = [
@@ -307,10 +433,90 @@ public final class AppSettings: ObservableObject {
         didSet { defaults.set(enableSystemDict, forKey: Keys.enableSystemDict) }
     }
 
+    // MARK: - Sidebar, Capture & Screen Recording Settings
+
+    @Published public var sidebarCollapsed: Bool {
+        didSet { defaults.set(sidebarCollapsed, forKey: Keys.sidebarCollapsed) }
+    }
+
+    @Published public var regionCaptureHotkeyPresetId: String {
+        didSet {
+            defaults.set(regionCaptureHotkeyPresetId, forKey: Keys.regionCaptureHotkeyPresetId)
+            onRegionCaptureHotkeyChanged?(currentRegionCaptureHotkey)
+        }
+    }
+
+    @Published public var fullCaptureHotkeyPresetId: String {
+        didSet {
+            defaults.set(fullCaptureHotkeyPresetId, forKey: Keys.fullCaptureHotkeyPresetId)
+            onFullCaptureHotkeyChanged?(currentFullCaptureHotkey)
+        }
+    }
+
+    @Published public var screenRecordHotkeyPresetId: String {
+        didSet {
+            defaults.set(screenRecordHotkeyPresetId, forKey: Keys.screenRecordHotkeyPresetId)
+            onScreenRecordHotkeyChanged?(currentScreenRecordHotkey)
+        }
+    }
+
+    @Published public var captureSaveDirectory: String {
+        didSet { defaults.set(captureSaveDirectory, forKey: Keys.captureSaveDirectory) }
+    }
+
+    /// Raw value of ImageExportFormat: "png", "jpg", "webp", "heic"
+    @Published public var captureDefaultFormat: String {
+        didSet { defaults.set(captureDefaultFormat, forKey: Keys.captureDefaultFormat) }
+    }
+
+    @Published public var captureAutoCopyToClipboard: Bool {
+        didSet { defaults.set(captureAutoCopyToClipboard, forKey: Keys.captureAutoCopyToClipboard) }
+    }
+
+    @Published public var captureAutoSaveToFolder: Bool {
+        didSet { defaults.set(captureAutoSaveToFolder, forKey: Keys.captureAutoSaveToFolder) }
+    }
+
+    @Published public var captureCompressionEnabled: Bool {
+        didSet { defaults.set(captureCompressionEnabled, forKey: Keys.captureCompressionEnabled) }
+    }
+
+    @Published public var captureCompressionQuality: Double {
+        didSet { defaults.set(captureCompressionQuality, forKey: Keys.captureCompressionQuality) }
+    }
+
+    @Published public var captureCompressionScale: Double {
+        didSet { defaults.set(captureCompressionScale, forKey: Keys.captureCompressionScale) }
+    }
+
+    @Published public var captureWatermarkText: String {
+        didSet { defaults.set(captureWatermarkText, forKey: Keys.captureWatermarkText) }
+    }
+
+    @Published public var recordingFPS: Int {
+        didSet { defaults.set(recordingFPS, forKey: Keys.recordingFPS) }
+    }
+
+    @Published public var recordingCaptureSystemAudio: Bool {
+        didSet { defaults.set(recordingCaptureSystemAudio, forKey: Keys.recordingCaptureSystemAudio) }
+    }
+
+    @Published public var recordingCaptureMicrophone: Bool {
+        didSet { defaults.set(recordingCaptureMicrophone, forKey: Keys.recordingCaptureMicrophone) }
+    }
+
+    /// Raw value of VideoExportPreset: "original", "balanced", "compact", "ultraCompact"
+    @Published public var recordingExportPreset: String {
+        didSet { defaults.set(recordingExportPreset, forKey: Keys.recordingExportPreset) }
+    }
+
     @Published public var hotkeyRegistrationOK: Bool = true
 
     public var onHotkeyChanged: ((HotkeyPreset) -> Void)?
     public var onTranslateHotkeyChanged: ((HotkeyPreset) -> Void)?
+    public var onRegionCaptureHotkeyChanged: ((HotkeyPreset) -> Void)?
+    public var onFullCaptureHotkeyChanged: ((HotkeyPreset) -> Void)?
+    public var onScreenRecordHotkeyChanged: ((HotkeyPreset) -> Void)?
     public var onAutoReindexIntervalChanged: ((Int) -> Void)?
 
     public var currentHotkey: HotkeyPreset {
@@ -319,6 +525,18 @@ public final class AppSettings: ObservableObject {
 
     public var currentTranslateHotkey: HotkeyPreset {
         HotkeyPreset.allTranslatePresets.first { $0.id == translateHotkeyPresetId } ?? .optionT
+    }
+
+    public var currentRegionCaptureHotkey: HotkeyPreset {
+        HotkeyPreset.allRegionCapturePresets.first { $0.id == regionCaptureHotkeyPresetId } ?? .optionA
+    }
+
+    public var currentFullCaptureHotkey: HotkeyPreset {
+        HotkeyPreset.allFullCapturePresets.first { $0.id == fullCaptureHotkeyPresetId } ?? .optionShiftA
+    }
+
+    public var currentScreenRecordHotkey: HotkeyPreset {
+        HotkeyPreset.allScreenRecordPresets.first { $0.id == screenRecordHotkeyPresetId } ?? .optionR
     }
 
     public var launchAtLoginEnabled: Bool {
@@ -359,6 +577,34 @@ public final class AppSettings: ObservableObject {
         self.enableYoudao = defaults.object(forKey: Keys.enableYoudao) as? Bool ?? true
         self.enableMyMemory = defaults.object(forKey: Keys.enableMyMemory) as? Bool ?? true
         self.enableSystemDict = defaults.object(forKey: Keys.enableSystemDict) as? Bool ?? true
+
+        let defaultCaptureDir = (home as NSString).appendingPathComponent("Pictures/QuickFind")
+        self.sidebarCollapsed = defaults.object(forKey: Keys.sidebarCollapsed) as? Bool ?? false
+        self.regionCaptureHotkeyPresetId = defaults.string(forKey: Keys.regionCaptureHotkeyPresetId) ?? HotkeyPreset.optionA.id
+        self.fullCaptureHotkeyPresetId = defaults.string(forKey: Keys.fullCaptureHotkeyPresetId) ?? HotkeyPreset.optionShiftA.id
+        self.screenRecordHotkeyPresetId = defaults.string(forKey: Keys.screenRecordHotkeyPresetId) ?? HotkeyPreset.optionR.id
+        self.captureSaveDirectory = defaults.string(forKey: Keys.captureSaveDirectory) ?? defaultCaptureDir
+        self.captureDefaultFormat = defaults.string(forKey: Keys.captureDefaultFormat) ?? "png"
+        self.captureAutoCopyToClipboard = defaults.object(forKey: Keys.captureAutoCopyToClipboard) as? Bool ?? true
+        self.captureAutoSaveToFolder = defaults.object(forKey: Keys.captureAutoSaveToFolder) as? Bool ?? false
+        self.captureCompressionEnabled = defaults.object(forKey: Keys.captureCompressionEnabled) as? Bool ?? false
+        let savedQuality = defaults.double(forKey: Keys.captureCompressionQuality)
+        self.captureCompressionQuality = savedQuality > 0.05 ? savedQuality : 0.82
+        let savedScale = defaults.double(forKey: Keys.captureCompressionScale)
+        self.captureCompressionScale = savedScale > 0.1 ? savedScale : 1.0
+        self.captureWatermarkText = defaults.string(forKey: Keys.captureWatermarkText) ?? "QuickFind"
+        let savedFPS = defaults.integer(forKey: Keys.recordingFPS)
+        self.recordingFPS = savedFPS > 0 ? savedFPS : 30
+        self.recordingCaptureSystemAudio = defaults.object(forKey: Keys.recordingCaptureSystemAudio) as? Bool ?? true
+        self.recordingCaptureMicrophone = defaults.object(forKey: Keys.recordingCaptureMicrophone) as? Bool ?? false
+        self.recordingExportPreset = defaults.string(forKey: Keys.recordingExportPreset) ?? "balanced"
+    }
+
+    public func ensureCaptureSaveDirectoryExists() -> URL {
+        let expanded = (captureSaveDirectory as NSString).expandingTildeInPath
+        let url = URL(fileURLWithPath: expanded, isDirectory: true)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        return url
     }
 
     public func snapshotTranslationConfig() -> TranslationConfig {
