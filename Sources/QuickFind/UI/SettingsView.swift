@@ -320,6 +320,7 @@ struct SettingsView: View {
             }
 
             Section("截图默认行为") {
+                Toggle("截图时自动隐藏 QuickFind 主窗口（关闭可截自身）", isOn: $settings.captureHideMainWindow)
                 Toggle("截图后自动复制到剪贴板（推荐）", isOn: $settings.captureAutoCopyToClipboard)
                 Toggle("截图后同时自动保存到默认目录", isOn: $settings.captureAutoSaveToFolder)
 

@@ -293,6 +293,7 @@ public final class AppSettings: ObservableObject {
         static let captureDefaultFormat = "qf.cap.defaultFormat"
         static let captureAutoCopyToClipboard = "qf.cap.autoCopyClipboard"
         static let captureAutoSaveToFolder = "qf.cap.autoSaveFolder"
+        static let captureHideMainWindow = "qf.cap.hideMainWindow"
         static let captureCompressionEnabled = "qf.cap.compressionEnabled"
         static let captureCompressionQuality = "qf.cap.compressionQuality"
         static let captureCompressionScale = "qf.cap.compressionScale"
@@ -477,6 +478,10 @@ public final class AppSettings: ObservableObject {
         didSet { defaults.set(captureAutoSaveToFolder, forKey: Keys.captureAutoSaveToFolder) }
     }
 
+    @Published public var captureHideMainWindow: Bool {
+        didSet { defaults.set(captureHideMainWindow, forKey: Keys.captureHideMainWindow) }
+    }
+
     @Published public var captureCompressionEnabled: Bool {
         didSet { defaults.set(captureCompressionEnabled, forKey: Keys.captureCompressionEnabled) }
     }
@@ -587,6 +592,7 @@ public final class AppSettings: ObservableObject {
         self.captureDefaultFormat = defaults.string(forKey: Keys.captureDefaultFormat) ?? "png"
         self.captureAutoCopyToClipboard = defaults.object(forKey: Keys.captureAutoCopyToClipboard) as? Bool ?? true
         self.captureAutoSaveToFolder = defaults.object(forKey: Keys.captureAutoSaveToFolder) as? Bool ?? false
+        self.captureHideMainWindow = defaults.object(forKey: Keys.captureHideMainWindow) as? Bool ?? true
         self.captureCompressionEnabled = defaults.object(forKey: Keys.captureCompressionEnabled) as? Bool ?? false
         let savedQuality = defaults.double(forKey: Keys.captureCompressionQuality)
         self.captureCompressionQuality = savedQuality > 0.05 ? savedQuality : 0.82

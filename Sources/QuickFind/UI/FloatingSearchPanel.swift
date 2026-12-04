@@ -63,8 +63,10 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
         shouldAutoDismissOnResignKey = tab.autoDismissesOnResignKey
         preferredSize = tab.preferredWindowSize
 
-        // Quick Spotlight tabs float above fullscreen apps; Studio tabs use normal level so Save/Open/Color panels stay on top
+        // Quick Spotlight tabs float above fullscreen apps and allow background dragging;
+        // Studio tabs use normal level & disable background drag so drawing/trimming NEVER moves the window!
         self.level = tab.autoDismissesOnResignKey ? .popUpMenu : .normal
+        self.isMovableByWindowBackground = tab.autoDismissesOnResignKey
 
         guard isVisible else { return }
         resizeKeepingCentered(to: tab.preferredWindowSize, animate: animateResize)
@@ -75,6 +77,7 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
             shouldAutoDismissOnResignKey = tab.autoDismissesOnResignKey
             preferredSize = tab.preferredWindowSize
             self.level = tab.autoDismissesOnResignKey ? .popUpMenu : .normal
+            self.isMovableByWindowBackground = tab.autoDismissesOnResignKey
         }
 
         if let front = NSWorkspace.shared.frontmostApplication,
@@ -153,6 +156,12 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let chars = event.charactersIgnoringModifiers?.lowercased()
 
+        // ⌘ + W closes window by hiding it to the top menu bar (keeps app running in status bar)
+        if flags == .command && chars == "w" {
+            dismissPanel(restorePreviousApp: true)
+            return true
+        }
+
         // ⌘ + \ toggles collapsible sidebar
         if flags == .command && chars == "\\" {
             onToggleSidebar?()
@@ -178,6 +187,11 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
         }
 
         return super.performKeyEquivalent(with: event)
+    }
+
+    override func performClose(_ sender: Any?) {
+        // Intercept standard macOS window close so clicking close / ⌘W always minimizes to menu bar instead of terminating
+        dismissPanel(restorePreviousApp: true)
     }
 
     func toggleQuickLook(for url: URL) {
