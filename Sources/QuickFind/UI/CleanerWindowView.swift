@@ -18,7 +18,7 @@ struct CleanerWindowView: View {
             Divider()
             bottomFooter
         }
-        .frame(minWidth: 900, minHeight: 620)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .onAppear {
             viewModel.onAppear()
         }

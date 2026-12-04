@@ -6,14 +6,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var statusCountMenuItem: NSMenuItem?
     private var hotkeyManager: GlobalHotkeyManager?
-    private var searchPanel: FloatingSearchPanel?
-    private var settingsWindow: NSWindow?
-    private var cleanerWindow: NSWindow?
-    private var cleanerViewModel: CleanerViewModel?
+    private var mainPanel: FloatingSearchPanel?
 
     private var fileIndex: FileIndex!
-    private var viewModel: SearchViewModel!
-    private let focusState = FocusTrigger()
+    private var workspaceState: WorkspaceState!
+    private var searchViewModel: SearchViewModel!
+    private var captureViewModel: CaptureViewModel!
+    private var recorderViewModel: RecorderViewModel!
+    private var cleanerViewModel: CleanerViewModel!
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.accessory)
@@ -21,30 +21,102 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         let settings = AppSettings.shared
         fileIndex = FileIndex(config: settings.snapshotConfig())
-        viewModel = SearchViewModel(fileIndex: fileIndex, settings: settings)
+        workspaceState = WorkspaceState()
+        searchViewModel = SearchViewModel(fileIndex: fileIndex, settings: settings)
+        captureViewModel = CaptureViewModel(settings: settings)
+        recorderViewModel = RecorderViewModel(settings: settings)
+        cleanerViewModel = CleanerViewModel(fileIndex: fileIndex)
 
-        viewModel.onRequestDismiss = { [weak self] in
-            self?.searchPanel?.dismissPanel(restorePreviousApp: true)
-        }
-        viewModel.onRequestOpenSettings = { [weak self] in
-            self?.searchPanel?.dismissPanel(restorePreviousApp: false)
-            self?.openSettingsWindow()
-        }
-        viewModel.onRequestOpenCleaner = { [weak self] in
-            self?.searchPanel?.dismissPanel(restorePreviousApp: false)
-            self?.openCleanerWindow()
-        }
-        viewModel.onRequestQuickLook = { [weak self] url in
-            self?.searchPanel?.toggleQuickLook(for: url)
-        }
-
-        setupSearchPanel()
+        wireCallbacks(settings: settings)
+        setupMainPanel(settings: settings)
         setupStatusBar()
-        setupGlobalHotkey()
+        setupGlobalHotkeys()
 
         fileIndex.start(autoReindexMinutes: settings.autoReindexMinutes)
 
-        // Periodically refresh menu bar count subtitle when menu opens
+        // Present main workspace on launch for immediate feedback
+        presentTab(.search)
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        presentTab(workspaceState.activeTab)
+        return true
+    }
+
+    // MARK: - Wiring
+
+    private func wireCallbacks(settings: AppSettings) {
+        workspaceState.onTabChanged = { [weak self] tab in
+            guard let self = self else { return }
+            switch tab {
+            case .search:
+                if self.searchViewModel.isTranslationMode {
+                    self.searchViewModel.isTranslationMode = false
+                }
+                self.workspaceState.bumpFocus()
+            case .translate:
+                if !self.searchViewModel.isTranslationMode {
+                    self.searchViewModel.isTranslationMode = true
+                }
+                self.workspaceState.bumpFocus()
+            case .cleaner:
+                self.cleanerViewModel.refreshDiskSpace()
+            default:
+                break
+            }
+            self.mainPanel?.applyWindowStyle(for: tab, animateResize: true)
+        }
+
+        workspaceState.onRequestHideWindow = { [weak self] in
+            self?.mainPanel?.dismissPanel(restorePreviousApp: true)
+        }
+
+        searchViewModel.onRequestDismiss = { [weak self] in
+            self?.mainPanel?.dismissPanel(restorePreviousApp: true)
+        }
+        searchViewModel.onRequestOpenSettings = { [weak self] in
+            self?.presentTab(.settings)
+        }
+        searchViewModel.onRequestOpenCleaner = { [weak self] in
+            self?.presentTab(.cleaner)
+        }
+        searchViewModel.onRequestQuickLook = { [weak self] url in
+            self?.mainPanel?.toggleQuickLook(for: url)
+        }
+        searchViewModel.onTranslationModeChanged = { [weak self] isTranslating in
+            guard let self = self else { return }
+            let target: WorkspaceTab = isTranslating ? .translate : .search
+            if self.workspaceState.activeTab != target {
+                self.workspaceState.activeTab = target
+            }
+        }
+
+        captureViewModel.onHideMainWindowForCapture = { [weak self] in
+            self?.mainPanel?.orderOut(nil)
+        }
+        captureViewModel.onShowCaptureTab = { [weak self] in
+            self?.presentTab(.capture)
+        }
+        captureViewModel.excludedWindowNumbersProvider = { [weak self] in
+            guard let num = self?.mainPanel?.windowNumber else { return [] }
+            return [num]
+        }
+
+        recorderViewModel.onHideMainWindowForRecording = { [weak self] in
+            self?.mainPanel?.orderOut(nil)
+        }
+        recorderViewModel.onShowRecorderTab = { [weak self] in
+            self?.presentTab(.recorder)
+        }
+        recorderViewModel.onRecordingStateChanged = { [weak self] isRecording in
+            self?.updateStatusBarIcon(isRecording: isRecording)
+            self?.rebuildStatusMenu()
+        }
+        recorderViewModel.excludedWindowNumbersProvider = { [weak self] in
+            guard let num = self?.mainPanel?.windowNumber else { return [] }
+            return [num]
+        }
+
         settings.onHotkeyChanged = { [weak self] preset in
             let ok = self?.hotkeyManager?.register(preset: preset, promptAccessibilityIfNeeded: true) ?? false
             AppSettings.shared.hotkeyRegistrationOK = ok
@@ -54,50 +126,83 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             _ = self?.hotkeyManager?.registerTranslate(preset: preset, promptAccessibilityIfNeeded: true)
             self?.rebuildStatusMenu()
         }
+        settings.onRegionCaptureHotkeyChanged = { [weak self] preset in
+            _ = self?.hotkeyManager?.registerRegionCapture(preset: preset)
+            self?.rebuildStatusMenu()
+        }
+        settings.onFullCaptureHotkeyChanged = { [weak self] preset in
+            _ = self?.hotkeyManager?.registerFullCapture(preset: preset)
+            self?.rebuildStatusMenu()
+        }
+        settings.onScreenRecordHotkeyChanged = { [weak self] preset in
+            _ = self?.hotkeyManager?.registerScreenRecord(preset: preset)
+            self?.rebuildStatusMenu()
+        }
         settings.onAutoReindexIntervalChanged = { [weak self] minutes in
             self?.fileIndex.configureAutoReindex(minutes: minutes)
         }
-
-        // Show search panel right away on first launch so user gets immediate feedback
-        showSearchPanel()
     }
 
-    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        showSearchPanel()
-        return true
-    }
+    // MARK: - Panel & Window Management
 
-    // MARK: - Panel & Windows
-
-    private func setupSearchPanel() {
-        let rootView = SearchPanelHostView(viewModel: viewModel, focusTrigger: focusState)
+    private func setupMainPanel(settings: AppSettings) {
+        let rootView = MainWorkspaceView(
+            workspace: workspaceState,
+            searchViewModel: searchViewModel,
+            captureViewModel: captureViewModel,
+            recorderViewModel: recorderViewModel,
+            cleanerViewModel: cleanerViewModel,
+            settings: settings
+        )
         let hostingView = NSHostingView(rootView: rootView)
-        hostingView.frame = NSRect(x: 0, y: 0, width: 760, height: 540)
+        let initialSize = WorkspaceTab.search.preferredWindowSize
+        hostingView.frame = NSRect(origin: .zero, size: initialSize)
+
         let panel = FloatingSearchPanel(contentView: hostingView)
         panel.onDidBecomeKey = { [weak self] in
-            self?.focusState.bump()
-            self?.viewModel.verifyVisibleMatchesOnShow()
+            guard let self = self else { return }
+            if self.workspaceState.activeTab == .search || self.workspaceState.activeTab == .translate {
+                self.workspaceState.bumpFocus()
+                self.searchViewModel.verifyVisibleMatchesOnShow()
+            }
         }
-        searchPanel = panel
+        panel.onSelectTab = { [weak self] tab in
+            self?.presentTab(tab)
+        }
+        panel.onToggleSidebar = { [weak self] in
+            self?.workspaceState.toggleSidebar()
+        }
+        mainPanel = panel
+    }
+
+    private func presentTab(_ tab: WorkspaceTab) {
+        if workspaceState.activeTab != tab {
+            workspaceState.activeTab = tab
+        } else {
+            if tab == .search { searchViewModel.isTranslationMode = false }
+            if tab == .translate { searchViewModel.isTranslationMode = true }
+        }
+        mainPanel?.presentOnActiveScreen(for: tab)
+        if tab == .search || tab == .translate {
+            workspaceState.bumpFocus()
+        }
     }
 
     private func toggleSearchPanel() {
-        guard let panel = searchPanel else { return }
-        if panel.isVisible && panel.isKeyWindow && !viewModel.isTranslationMode {
+        guard let panel = mainPanel else { return }
+        if panel.isVisible && panel.isKeyWindow && workspaceState.activeTab == .search {
             panel.dismissPanel(restorePreviousApp: true)
         } else {
-            viewModel.isTranslationMode = false
-            showSearchPanel()
+            presentTab(.search)
         }
     }
 
     private func toggleTranslationPanel() {
-        guard let panel = searchPanel else { return }
-        if panel.isVisible && panel.isKeyWindow && viewModel.isTranslationMode {
+        guard let panel = mainPanel else { return }
+        if panel.isVisible && panel.isKeyWindow && workspaceState.activeTab == .translate {
             panel.dismissPanel(restorePreviousApp: true)
         } else {
-            viewModel.isTranslationMode = true
-            showSearchPanel()
+            presentTab(.translate)
         }
     }
 
@@ -125,95 +230,92 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.mainMenu = mainMenu
     }
 
-    private func showSearchPanel() {
-        guard let panel = searchPanel else { return }
-        panel.presentOnActiveScreen()
-        focusState.bump()
-    }
-
-    private func openSettingsWindow() {
-        if let existing = settingsWindow {
-            NSApp.activate(ignoringOtherApps: true)
-            existing.makeKeyAndOrderFront(nil)
-            return
-        }
-
-        let settingsView = SettingsView(settings: AppSettings.shared, viewModel: viewModel)
-        let hosting = NSHostingController(rootView: settingsView)
-        let window = NSWindow(contentViewController: hosting)
-        window.title = "QuickFind 设置"
-        window.styleMask = [.titled, .closable, .miniaturizable]
-        window.center()
-        window.isReleasedWhenClosed = false
-        settingsWindow = window
-
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
-    }
-
-    private func openCleanerWindow() {
-        if let existing = cleanerWindow {
-            cleanerViewModel?.refreshDiskSpace()
-            NSApp.activate(ignoringOtherApps: true)
-            existing.makeKeyAndOrderFront(nil)
-            return
-        }
-
-        let vm = CleanerViewModel(fileIndex: fileIndex)
-        cleanerViewModel = vm
-        let cleanerView = CleanerWindowView(viewModel: vm)
-        let hosting = NSHostingController(rootView: cleanerView)
-        let window = NSWindow(contentViewController: hosting)
-        window.title = "QuickFind — 磁盘扫描与软件连根清理中心"
-        window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
-        window.setContentSize(NSSize(width: 920, height: 640))
-        window.center()
-        window.isReleasedWhenClosed = false
-        cleanerWindow = window
-
-        NSApp.activate(ignoringOtherApps: true)
-        window.makeKeyAndOrderFront(nil)
-    }
-
     // MARK: - Menu Bar
 
     private func setupStatusBar() {
         let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        if let button = item.button {
-            button.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "QuickFind")
-            button.toolTip = "QuickFind — 极速本地文件搜索"
-        }
         statusItem = item
+        updateStatusBarIcon(isRecording: false)
         rebuildStatusMenu()
+    }
+
+    private func updateStatusBarIcon(isRecording: Bool) {
+        guard let button = statusItem?.button else { return }
+        if isRecording {
+            button.image = NSImage(systemSymbolName: "record.circle.fill", accessibilityDescription: "QuickFind 正在录屏")
+            button.contentTintColor = .systemRed
+            button.toolTip = "QuickFind — 正在录屏（点击可停止）"
+        } else {
+            button.image = NSImage(systemSymbolName: "magnifyingglass", accessibilityDescription: "QuickFind")
+            button.contentTintColor = nil
+            button.toolTip = "QuickFind — 文件搜索 · 翻译 · 截图 · 录屏 · 清理"
+        }
     }
 
     private func rebuildStatusMenu() {
         let menu = NSMenu()
         menu.delegate = self
 
-        let hotkeyLabel = AppSettings.shared.currentHotkey.label
-        let openItem = NSMenuItem(title: "打开文件搜索 (\(hotkeyLabel))", action: #selector(menuOpenSearch), keyEquivalent: "")
+        let settings = AppSettings.shared
+
+        if recorderViewModel.isRecording {
+            let stopRecItem = NSMenuItem(title: "⏹ 停止当前桌面录屏 (\(recorderViewModel.formattedElapsed))", action: #selector(menuToggleScreenRecord), keyEquivalent: "")
+            stopRecItem.target = self
+            menu.addItem(stopRecItem)
+            menu.addItem(.separator())
+        }
+
+        let openItem = NSMenuItem(title: "文件搜索 (\(settings.currentHotkey.label))", action: #selector(menuOpenSearch), keyEquivalent: "")
         openItem.target = self
         menu.addItem(openItem)
 
-        let trPreset = AppSettings.shared.currentTranslateHotkey
-        let trTitle = trPreset.isDisabled ? "打开即时翻译" : "打开即时翻译 (\(trPreset.label))"
+        let trPreset = settings.currentTranslateHotkey
+        let trTitle = trPreset.isDisabled ? "即时翻译" : "即时翻译 (\(trPreset.label))"
         let openTrItem = NSMenuItem(title: trTitle, action: #selector(menuOpenTranslate), keyEquivalent: "")
         openTrItem.target = self
         menu.addItem(openTrItem)
 
-        if AppSettings.shared.currentHotkey.isDoubleLeftCommand && !AppSettings.shared.hotkeyRegistrationOK {
+        menu.addItem(.separator())
+
+        let regionPreset = settings.currentRegionCaptureHotkey
+        let regionTitle = regionPreset.isDisabled ? "局部区域截图" : "局部区域截图 (\(regionPreset.label))"
+        let regionItem = NSMenuItem(title: regionTitle, action: #selector(menuRegionCapture), keyEquivalent: "")
+        regionItem.target = self
+        menu.addItem(regionItem)
+
+        let fullPreset = settings.currentFullCaptureHotkey
+        let fullTitle = fullPreset.isDisabled ? "全屏截图" : "全屏截图 (\(fullPreset.label))"
+        let fullItem = NSMenuItem(title: fullTitle, action: #selector(menuFullCapture), keyEquivalent: "")
+        fullItem.target = self
+        menu.addItem(fullItem)
+
+        let captureStudioItem = NSMenuItem(title: "打开截图与标注工作室", action: #selector(menuOpenCaptureStudio), keyEquivalent: "")
+        captureStudioItem.target = self
+        menu.addItem(captureStudioItem)
+
+        let recPreset = settings.currentScreenRecordHotkey
+        let recLabel = recorderViewModel.isRecording ? "停止桌面录屏" : "开始全屏录屏"
+        let recTitle = recPreset.isDisabled ? recLabel : "\(recLabel) (\(recPreset.label))"
+        let recItem = NSMenuItem(title: recTitle, action: #selector(menuToggleScreenRecord), keyEquivalent: "")
+        recItem.target = self
+        menu.addItem(recItem)
+
+        let regionRecItem = NSMenuItem(title: "自定义区域录屏…", action: #selector(menuRegionRecord), keyEquivalent: "")
+        regionRecItem.target = self
+        menu.addItem(regionRecItem)
+
+        menu.addItem(.separator())
+
+        if settings.currentHotkey.isDoubleLeftCommand && !settings.hotkeyRegistrationOK {
             let permItem = NSMenuItem(title: "⚠️ 点击开启「输入监控」以全局生效双击左 ⌘", action: #selector(menuOpenInputMonitoring), keyEquivalent: "")
             permItem.target = self
             menu.addItem(permItem)
         }
 
-        let countItem = NSMenuItem(title: "已索引 \(viewModel.indexedCount.formatted()) 项", action: nil, keyEquivalent: "")
+        let countItem = NSMenuItem(title: "已索引 \(searchViewModel.indexedCount.formatted()) 项", action: nil, keyEquivalent: "")
         countItem.isEnabled = false
         statusCountMenuItem = countItem
         menu.addItem(countItem)
-
-        menu.addItem(.separator())
 
         let cleanerItem = NSMenuItem(title: "磁盘扫描与软件清理…", action: #selector(menuOpenCleaner), keyEquivalent: "d")
         cleanerItem.target = self
@@ -223,7 +325,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         rebuildItem.target = self
         menu.addItem(rebuildItem)
 
-        let settingsItem = NSMenuItem(title: "设置…", action: #selector(menuOpenSettings), keyEquivalent: ",")
+        let settingsItem = NSMenuItem(title: "偏好设置…", action: #selector(menuOpenSettings), keyEquivalent: ",")
         settingsItem.target = self
         menu.addItem(settingsItem)
 
@@ -236,9 +338,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         statusItem?.menu = menu
     }
 
-    // MARK: - Global Hotkey
+    // MARK: - Global Hotkeys
 
-    private func setupGlobalHotkey() {
+    private func setupGlobalHotkeys() {
+        let settings = AppSettings.shared
         let manager = GlobalHotkeyManager { [weak self] in
             Task { @MainActor in
                 self?.toggleSearchPanel()
@@ -249,49 +352,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.toggleTranslationPanel()
             }
         }
+        manager.onRegionCaptureTrigger = { [weak self] in
+            Task { @MainActor in
+                self?.captureViewModel.startRegionCapture()
+            }
+        }
+        manager.onFullCaptureTrigger = { [weak self] in
+            Task { @MainActor in
+                self?.captureViewModel.startFullscreenCapture()
+            }
+        }
+        manager.onScreenRecordTrigger = { [weak self] in
+            Task { @MainActor in
+                self?.recorderViewModel.toggleRecording()
+            }
+        }
         manager.onAccessibilityStatusChanged = { [weak self] trusted in
             Task { @MainActor in
                 AppSettings.shared.hotkeyRegistrationOK = trusted
                 self?.rebuildStatusMenu()
             }
         }
-        let ok = manager.register(preset: AppSettings.shared.currentHotkey, promptAccessibilityIfNeeded: true)
-        _ = manager.registerTranslate(preset: AppSettings.shared.currentTranslateHotkey, promptAccessibilityIfNeeded: false)
-        AppSettings.shared.hotkeyRegistrationOK = ok
+
+        let ok = manager.register(preset: settings.currentHotkey, promptAccessibilityIfNeeded: true)
+        _ = manager.registerTranslate(preset: settings.currentTranslateHotkey, promptAccessibilityIfNeeded: false)
+        _ = manager.registerRegionCapture(preset: settings.currentRegionCaptureHotkey)
+        _ = manager.registerFullCapture(preset: settings.currentFullCaptureHotkey)
+        _ = manager.registerScreenRecord(preset: settings.currentScreenRecordHotkey)
+        settings.hotkeyRegistrationOK = ok
         hotkeyManager = manager
     }
 
     // MARK: - Menu Actions
 
-    @objc private func menuOpenSearch() {
-        viewModel.isTranslationMode = false
-        showSearchPanel()
-    }
-
-    @objc private func menuOpenTranslate() {
-        viewModel.isTranslationMode = true
-        showSearchPanel()
-    }
-
-    @objc private func menuOpenInputMonitoring() {
-        GlobalHotkeyManager.openInputMonitoringSettings()
-    }
-
-    @objc private func menuOpenCleaner() {
-        openCleanerWindow()
-    }
-
-    @objc private func menuRebuildIndex() {
-        viewModel.rebuildIndex()
-    }
-
-    @objc private func menuOpenSettings() {
-        openSettingsWindow()
-    }
-
-    @objc private func menuQuit() {
-        NSApp.terminate(nil)
-    }
+    @objc private func menuOpenSearch() { presentTab(.search) }
+    @objc private func menuOpenTranslate() { presentTab(.translate) }
+    @objc private func menuRegionCapture() { captureViewModel.startRegionCapture() }
+    @objc private func menuFullCapture() { captureViewModel.startFullscreenCapture() }
+    @objc private func menuOpenCaptureStudio() { presentTab(.capture) }
+    @objc private func menuToggleScreenRecord() { recorderViewModel.toggleRecording() }
+    @objc private func menuRegionRecord() { recorderViewModel.startRegionRecording() }
+    @objc private func menuOpenInputMonitoring() { GlobalHotkeyManager.openInputMonitoringSettings() }
+    @objc private func menuOpenCleaner() { presentTab(.cleaner) }
+    @objc private func menuRebuildIndex() { searchViewModel.rebuildIndex() }
+    @objc private func menuOpenSettings() { presentTab(.settings) }
+    @objc private func menuQuit() { NSApp.terminate(nil) }
 }
 
 extension AppDelegate: NSMenuDelegate {
@@ -302,20 +407,5 @@ extension AppDelegate: NSMenuDelegate {
         } else {
             statusCountMenuItem?.title = "已索引 \(stats.count.formatted()) 项"
         }
-    }
-}
-
-@MainActor
-private final class FocusTrigger: ObservableObject {
-    @Published var token: Int = 0
-    func bump() { token &+= 1 }
-}
-
-private struct SearchPanelHostView: View {
-    @ObservedObject var viewModel: SearchViewModel
-    @ObservedObject var focusTrigger: FocusTrigger
-
-    var body: some View {
-        SearchView(viewModel: viewModel, focusToken: $focusTrigger.token)
     }
 }

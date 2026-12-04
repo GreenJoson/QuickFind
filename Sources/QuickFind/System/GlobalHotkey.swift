@@ -99,6 +99,9 @@ public final class GlobalHotkeyManager {
     private var hotKeyRef: EventHotKeyRef?
     private var backupHotKeyRef: EventHotKeyRef?
     private var translateHotKeyRef: EventHotKeyRef?
+    private var regionCaptureHotKeyRef: EventHotKeyRef?
+    private var fullCaptureHotKeyRef: EventHotKeyRef?
+    private var screenRecordHotKeyRef: EventHotKeyRef?
     private var eventHandlerRef: EventHandlerRef?
 
     // Low-level HID/Session CGEventTap
@@ -121,18 +124,26 @@ public final class GlobalHotkeyManager {
 
     private var lastSearchFireUptime: TimeInterval = 0
     private var lastTranslateFireUptime: TimeInterval = 0
+    private var lastCaptureFireUptime: TimeInterval = 0
+    private var lastRecordFireUptime: TimeInterval = 0
 
     private let leftCmdDetector = DoubleTapCommandDetector(targetKeyCode: DoubleTapCommandDetector.leftCommandKeyCode)
     private let leftOptDetector = DoubleTapCommandDetector(targetKeyCode: DoubleTapCommandDetector.leftOptionKeyCode)
 
     private let onTrigger: () -> Void
     public var onTranslateTrigger: (() -> Void)?
+    public var onRegionCaptureTrigger: (() -> Void)?
+    public var onFullCaptureTrigger: (() -> Void)?
+    public var onScreenRecordTrigger: (() -> Void)?
     public var onAccessibilityStatusChanged: ((Bool) -> Void)?
 
     private static let signature: OSType = 0x5146_484B // "QFHK"
     private static let primaryHotKeyId: UInt32 = 1
     private static let backupHotKeyId: UInt32 = 2
     private static let translateHotKeyId: UInt32 = 3
+    private static let regionCaptureHotKeyId: UInt32 = 4
+    private static let fullCaptureHotKeyId: UInt32 = 5
+    private static let screenRecordHotKeyId: UInt32 = 6
 
     public init(onTrigger: @escaping () -> Void) {
         self.onTrigger = onTrigger
@@ -256,10 +267,70 @@ public final class GlobalHotkeyManager {
         return status == noErr
     }
 
+    @discardableResult
+    public func registerRegionCapture(preset: HotkeyPreset) -> Bool {
+        if let ref = regionCaptureHotKeyRef {
+            UnregisterEventHotKey(ref)
+            regionCaptureHotKeyRef = nil
+        }
+        guard !preset.isDisabled else { return true }
+        let hkId = EventHotKeyID(signature: Self.signature, id: Self.regionCaptureHotKeyId)
+        let status = RegisterEventHotKey(
+            preset.keyCode,
+            preset.modifiers,
+            hkId,
+            GetApplicationEventTarget(),
+            0,
+            &regionCaptureHotKeyRef
+        )
+        return status == noErr
+    }
+
+    @discardableResult
+    public func registerFullCapture(preset: HotkeyPreset) -> Bool {
+        if let ref = fullCaptureHotKeyRef {
+            UnregisterEventHotKey(ref)
+            fullCaptureHotKeyRef = nil
+        }
+        guard !preset.isDisabled else { return true }
+        let hkId = EventHotKeyID(signature: Self.signature, id: Self.fullCaptureHotKeyId)
+        let status = RegisterEventHotKey(
+            preset.keyCode,
+            preset.modifiers,
+            hkId,
+            GetApplicationEventTarget(),
+            0,
+            &fullCaptureHotKeyRef
+        )
+        return status == noErr
+    }
+
+    @discardableResult
+    public func registerScreenRecord(preset: HotkeyPreset) -> Bool {
+        if let ref = screenRecordHotKeyRef {
+            UnregisterEventHotKey(ref)
+            screenRecordHotKeyRef = nil
+        }
+        guard !preset.isDisabled else { return true }
+        let hkId = EventHotKeyID(signature: Self.signature, id: Self.screenRecordHotKeyId)
+        let status = RegisterEventHotKey(
+            preset.keyCode,
+            preset.modifiers,
+            hkId,
+            GetApplicationEventTarget(),
+            0,
+            &screenRecordHotKeyRef
+        )
+        return status == noErr
+    }
+
     public func unregisterAll() {
         if let ref = hotKeyRef { UnregisterEventHotKey(ref); hotKeyRef = nil }
         if let backup = backupHotKeyRef { UnregisterEventHotKey(backup); backupHotKeyRef = nil }
         if let tr = translateHotKeyRef { UnregisterEventHotKey(tr); translateHotKeyRef = nil }
+        if let rc = regionCaptureHotKeyRef { UnregisterEventHotKey(rc); regionCaptureHotKeyRef = nil }
+        if let fc = fullCaptureHotKeyRef { UnregisterEventHotKey(fc); fullCaptureHotKeyRef = nil }
+        if let sr = screenRecordHotKeyRef { UnregisterEventHotKey(sr); screenRecordHotKeyRef = nil }
         removeCGEventTap()
         removeNSEventFallbackMonitors()
         cancelLongPress()
@@ -313,6 +384,27 @@ public final class GlobalHotkeyManager {
         guard (now - lastTranslateFireUptime) > 0.22 else { return }
         lastTranslateFireUptime = now
         onTranslateTrigger?()
+    }
+
+    private func fireRegionCaptureDebounced() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard (now - lastCaptureFireUptime) > 0.30 else { return }
+        lastCaptureFireUptime = now
+        onRegionCaptureTrigger?()
+    }
+
+    private func fireFullCaptureDebounced() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard (now - lastCaptureFireUptime) > 0.30 else { return }
+        lastCaptureFireUptime = now
+        onFullCaptureTrigger?()
+    }
+
+    private func fireScreenRecordDebounced() {
+        let now = ProcessInfo.processInfo.systemUptime
+        guard (now - lastRecordFireUptime) > 0.35 else { return }
+        lastRecordFireUptime = now
+        onScreenRecordTrigger?()
     }
 
     // MARK: - Low-Level CGEventTap
@@ -568,9 +660,16 @@ public final class GlobalHotkeyManager {
                 let manager = Unmanaged<GlobalHotkeyManager>.fromOpaque(userData).takeUnretainedValue()
                 let idVal = hkId.id
                 DispatchQueue.main.async {
-                    if idVal == GlobalHotkeyManager.translateHotKeyId {
+                    switch idVal {
+                    case GlobalHotkeyManager.translateHotKeyId:
                         manager.fireTranslateDebounced()
-                    } else {
+                    case GlobalHotkeyManager.regionCaptureHotKeyId:
+                        manager.fireRegionCaptureDebounced()
+                    case GlobalHotkeyManager.fullCaptureHotKeyId:
+                        manager.fireFullCaptureDebounced()
+                    case GlobalHotkeyManager.screenRecordHotKeyId:
+                        manager.fireScreenRecordDebounced()
+                    default:
                         manager.fireSearchDebounced()
                     }
                 }

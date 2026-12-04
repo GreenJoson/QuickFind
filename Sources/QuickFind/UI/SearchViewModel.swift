@@ -51,6 +51,7 @@ public final class SearchViewModel: ObservableObject {
     public var onRequestOpenSettings: (() -> Void)?
     public var onRequestOpenCleaner: (() -> Void)?
     public var onRequestQuickLook: ((URL) -> Void)?
+    public var onTranslationModeChanged: ((Bool) -> Void)?
 
     private var toastTask: Task<Void, Never>?
     private var translationTask: Task<Void, Never>?
@@ -128,6 +129,7 @@ public final class SearchViewModel: ObservableObject {
 
     public func toggleTranslationMode() {
         isTranslationMode.toggle()
+        onTranslationModeChanged?(isTranslationMode)
         showToast(isTranslationMode ? "已切换到翻译模式 (⌘T 返回搜文件)" : "已切换回本地文件搜索")
     }
 

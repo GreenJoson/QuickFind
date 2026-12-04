@@ -40,13 +40,7 @@ struct SearchView: View {
             Divider().opacity(0.6)
             statusBar
         }
-        .frame(width: 760, height: 540)
-        .background(VisualEffectBackground(material: .popover, blendingMode: .behindWindow))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Color.primary.opacity(0.14), lineWidth: 1)
-        )
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 
     // MARK: - Multi-Line Scrollable TextBox Header

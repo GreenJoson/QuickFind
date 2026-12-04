@@ -1,6 +1,6 @@
 # QuickFind
 
-**Everything for macOS** — A blazing-fast, lightweight local file search launcher, multi-engine translator, and deep disk/app cleaner built in 100% pure native Swift.
+**Everything for macOS** — A blazing-fast, collapsible-sidebar native macOS productivity suite combining local file search, multi-engine translation, screenshot & annotation studio, desktop screen recording (MP4 trim/compress), and deep disk/app cleaning — built in 100% pure native Swift.
 
 English | [简体中文](./README.zh-CN.md)
 
@@ -43,7 +43,17 @@ Windows users have long loved **Everything** for its sub-millisecond filename se
   - **macOS Offline Dictionary** (`DictionaryServices`, zero-latency offline lookup)
 - Built-in native macOS text-to-speech (`🔊`) and instant `↵` / `⌘1–5` copy shortcuts.
 
-### 3. Deep Disk Cleaner & App Uninstaller (`⌘ + D`)
+### 3. Screenshot & Annotation Studio (`⌥ + A` / `⌥ + ⇧ + A`)
+- **Region & Fullscreen Capture**: Native `ScreenCaptureKit` Retina capture with crosshair selection HUD and live `W × H` pixel badge.
+- **Clipboard-First Workflow**: Captures automatically copy to the macOS clipboard (`⌘V` anywhere immediately), and also supports pasting any clipboard image (`⌘V`) or opening disk images for annotation/conversion.
+- **Full Annotation Suite**: Freehand brush, circle/ellipse, rectangle, arrow, banner/inline titles, mosaic pixelation, customizable text watermarks (corner, center, or diagonal tile), multi-color palette, stroke width, and undo/redo.
+- **Multi-Format & Compression**: Export as **PNG, JPG, WebP, or HEIC** in **Original** or **Compressed** mode (quality slider + scale presets with live size comparison), save to a customizable default folder (`⌘S`), or Save As (`⇧⌘S`).
+
+### 4. Desktop Screen Recorder & MP4 Video Studio (`⌥ + R`)
+- **Fullscreen & Region Recording**: Hardware-accelerated `ScreenCaptureKit` → H.264/AAC `.mp4` recording at 24/30/60 FPS with optional system audio & microphone, floating recording timer HUD, and click-through region frame.
+- **Built-in Trim & Compress Editor**: Native `AVPlayer` preview, visual filmstrip dual-handle trim timeline, and one-click MP4 compression presets (`Original`, `Balanced 1080p`, `Compact 720p`, `Ultra-Compact 540p`).
+
+### 5. Deep Disk Cleaner & App Uninstaller (`⌘ + D`)
 - **Smart Cache Scanner**: Reclaims tens of GBs from Xcode `DerivedData`, `.dartServer`, Gradle, npm/pnpm/Cargo/Homebrew caches, AI coding tools, browsers, and media editors—strictly preserving logins, passwords, and chat databases.
 - **App Deep Uninstaller & Orphan Detector**: Inspects `.app` bundles alongside all 12 hidden `~/Library` locations (`Containers`, `Group Containers`, `Application Support`, `Caches`, `Preferences`, `Saved Application State`, `LaunchAgents`, etc.) for complete removal or leftover cleanup of previously trashed apps.
 - **Large Files Radar**: Instantly surfaces forgotten `.dmg`, `.iso`, `.apk`, `.hprof`, and video files (`≥ 100 MB / 500 MB / 1 GB`).
@@ -71,6 +81,10 @@ Windows users have long loved **Everything** for its sub-millisecond filename se
 | :--- | :--- |
 | `Left ⌘ × 2` or `⌘ + ⇧ + Space` | Summon / hide **File Search** globally |
 | `⌥ + T` (or `Left ⌥ × 2`) | Summon / hide **Translator** directly in 1 step |
+| `⌥ + A` / `⌥ + ⇧ + A` | **Region Screenshot** / **Fullscreen Screenshot** globally |
+| `⌥ + R` | Start / stop **Desktop Screen Recording** (MP4) globally |
+| `⌃ + 1` ~ `⌃ + 5` | Switch sidebar modules (Search / Translate / Capture / Recorder / Cleaner) |
+| `⌘ + \` | Toggle collapsible left sidebar |
 | `↵` (Enter) | Open selected file (or copy primary translation) |
 | `⇧ + ↵` | Insert newline in multi-line input box |
 | `⌘ + ↵` | Reveal selected file in Finder |
