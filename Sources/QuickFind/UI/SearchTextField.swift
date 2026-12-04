@@ -207,6 +207,9 @@ struct SearchTextField: NSViewRepresentable {
         }
 
         func handleKeyDown(_ event: NSEvent) -> Bool {
+            if let tv = textView, tv.hasMarkedText() {
+                return false
+            }
             let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
             guard flags == .command else { return false }
 

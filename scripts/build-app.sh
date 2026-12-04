@@ -164,12 +164,25 @@ else
 fi
 
 if [[ "${1:-}" == "--install" ]]; then
-  echo "==> Installing to $INSTALL_DEST..."
+  echo "==> Installing to $INSTALL_DEST (atomic staged swap)..."
+  STAGING_DEST="/Applications/.${APP_NAME}.app.staging"
+  BACKUP_DEST="/Applications/.${APP_NAME}.app.backup"
+  rm -rf "$STAGING_DEST" "$BACKUP_DEST"
+  cp -R "$APP_BUNDLE" "$STAGING_DEST"
+  codesign --verify --deep --strict "$STAGING_DEST" 2>/dev/null || true
   pkill -x "$APP_NAME" 2>/dev/null || true
   sleep 0.4
-  rm -rf "$INSTALL_DEST"
-  cp -R "$APP_BUNDLE" "$INSTALL_DEST"
-  echo "==> Installed: $INSTALL_DEST"
+  if [[ -d "$INSTALL_DEST" ]]; then
+    mv "$INSTALL_DEST" "$BACKUP_DEST"
+  fi
+  if mv "$STAGING_DEST" "$INSTALL_DEST"; then
+    rm -rf "$BACKUP_DEST"
+    echo "==> Installed: $INSTALL_DEST"
+  else
+    [[ -d "$BACKUP_DEST" ]] && mv "$BACKUP_DEST" "$INSTALL_DEST"
+    echo "Error: Failed to swap installed bundle; restored previous version."
+    exit 1
+  fi
 fi
 
 echo "==> Done: $APP_BUNDLE"

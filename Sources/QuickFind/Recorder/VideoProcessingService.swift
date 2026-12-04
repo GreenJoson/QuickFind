@@ -181,16 +181,22 @@ public enum VideoProcessingService {
             duration: CMTime(seconds: clipDuration, preferredTimescale: 600)
         )
 
-        if FileManager.default.fileExists(atPath: outputURL.path) {
-            try? FileManager.default.removeItem(at: outputURL)
+        let parentDir = outputURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: parentDir, withIntermediateDirectories: true)
+
+        // Always write into a sibling temporary file first so an aborted/failed export NEVER deletes an existing file!
+        let stagingURL = parentDir.appendingPathComponent(".\(outputURL.deletingPathExtension().lastPathComponent)_\(UUID().uuidString).tmp.mp4")
+        defer {
+            if FileManager.default.fileExists(atPath: stagingURL.path) {
+                try? FileManager.default.removeItem(at: stagingURL)
+            }
         }
-        try FileManager.default.createDirectory(at: outputURL.deletingLastPathComponent(), withIntermediateDirectories: true)
 
         // Fast path for Original preset when MP4 passthrough is supported
         if preset == .original,
            let session = AVAssetExportSession(asset: asset, presetName: AVAssetExportPresetPassthrough),
            session.supportedFileTypes.contains(.mp4) {
-            session.outputURL = outputURL
+            session.outputURL = stagingURL
             session.outputFileType = .mp4
             session.timeRange = timeRange
             session.shouldOptimizeForNetworkUse = true
@@ -205,20 +211,30 @@ public enum VideoProcessingService {
             progressTask.cancel()
 
             if session.status == .completed {
+                try moveAtomically(from: stagingURL, to: outputURL)
                 onProgress(1.0)
                 return outputURL
             }
-            // Fall through to full re-encode if passthrough fails (e.g. non-MP4 codec source)
-            try? FileManager.default.removeItem(at: outputURL)
+            try? FileManager.default.removeItem(at: stagingURL)
         }
 
-        return try await transcodeToMP4(
+        _ = try await transcodeToMP4(
             asset: asset,
-            outputURL: outputURL,
+            outputURL: stagingURL,
             timeRange: timeRange,
             preset: preset,
             onProgress: onProgress
         )
+        try moveAtomically(from: stagingURL, to: outputURL)
+        return outputURL
+    }
+
+    private static func moveAtomically(from stagingURL: URL, to destinationURL: URL) throws {
+        if FileManager.default.fileExists(atPath: destinationURL.path) {
+            _ = try FileManager.default.replaceItemAt(destinationURL, withItemAt: stagingURL)
+        } else {
+            try FileManager.default.moveItem(at: stagingURL, to: destinationURL)
+        }
     }
 
     private static func transcodeToMP4(
@@ -237,10 +253,18 @@ public enum VideoProcessingService {
         let naturalSize = try await videoTrack.load(.naturalSize)
         let preferredTransform = try await videoTrack.load(.preferredTransform)
         let oriented = naturalSize.applying(preferredTransform)
-        let srcW = max(2, Int(round(abs(oriented.width))))
-        let srcH = max(2, Int(round(abs(oriented.height))))
+        let displayH = max(2, Int(round(abs(oriented.height))))
 
-        let (targetW, targetH) = computeTargetDimensions(width: srcW, height: srcH, maxHeight: preset.maxHeight)
+        // Scale the UNROTATED encoded dimensions so preserving `preferredTransform` keeps portrait MOV aspect ratio exact!
+        let scaleFactor: Double
+        if let capH = preset.maxHeight, displayH > capH {
+            scaleFactor = Double(capH) / Double(displayH)
+        } else {
+            scaleFactor = 1.0
+        }
+        let encodedW = max(2, (Int(round(abs(naturalSize.width) * scaleFactor)) / 2) * 2)
+        let encodedH = max(2, (Int(round(abs(naturalSize.height) * scaleFactor)) / 2) * 2)
+        let (targetW, targetH) = (encodedW, encodedH)
         let bitRate = preset.targetBitRate ?? max(4_000_000, min(14_000_000, targetW * targetH * 5))
 
         let reader: AVAssetReader
@@ -349,11 +373,25 @@ public enum VideoProcessingService {
             let group = DispatchGroup()
             let videoQueue = DispatchQueue(label: "quickfind.video.transcode.video")
             let audioQueue = DispatchQueue(label: "quickfind.video.transcode.audio")
+            let failLock = NSLock()
+            var writeFailed = false
 
             group.enter()
             var videoDone = false
+            func finishVideo() {
+                guard !videoDone else { return }
+                videoDone = true
+                vInBox.value.markAsFinished()
+                group.leave()
+            }
+
             vInBox.value.requestMediaDataWhenReady(on: videoQueue) {
                 while vInBox.value.isReadyForMoreMediaData {
+                    let aborted = failLock.withLock { writeFailed }
+                    if aborted {
+                        finishVideo()
+                        break
+                    }
                     if let sample = vOutBox.value.copyNextSampleBuffer() {
                         let pts = CMTimeGetSeconds(CMSampleBufferGetPresentationTimeStamp(sample))
                         if pts.isFinite {
@@ -361,14 +399,13 @@ public enum VideoProcessingService {
                             onProgress(pct)
                         }
                         if !vInBox.value.append(sample) {
+                            failLock.withLock { writeFailed = true }
+                            readerBox.value.cancelReading()
+                            finishVideo()
                             break
                         }
                     } else {
-                        if !videoDone {
-                            videoDone = true
-                            vInBox.value.markAsFinished()
-                            group.leave()
-                        }
+                        finishVideo()
                         break
                     }
                 }
@@ -377,18 +414,28 @@ public enum VideoProcessingService {
             if let aOut = aOutBox, let aIn = aInBox {
                 group.enter()
                 var audioDone = false
+                func finishAudio() {
+                    guard !audioDone else { return }
+                    audioDone = true
+                    aIn.value.markAsFinished()
+                    group.leave()
+                }
                 aIn.value.requestMediaDataWhenReady(on: audioQueue) {
                     while aIn.value.isReadyForMoreMediaData {
+                        let aborted = failLock.withLock { writeFailed }
+                        if aborted {
+                            finishAudio()
+                            break
+                        }
                         if let sample = aOut.value.copyNextSampleBuffer() {
                             if !aIn.value.append(sample) {
+                                failLock.withLock { writeFailed = true }
+                                readerBox.value.cancelReading()
+                                finishAudio()
                                 break
                             }
                         } else {
-                            if !audioDone {
-                                audioDone = true
-                                aIn.value.markAsFinished()
-                                group.leave()
-                            }
+                            finishAudio()
                             break
                         }
                     }
@@ -396,9 +443,13 @@ public enum VideoProcessingService {
             }
 
             group.notify(queue: DispatchQueue.global(qos: .userInitiated)) {
-                if readerBox.value.status == .failed {
+                let didFailWrite = failLock.withLock { writeFailed }
+                if didFailWrite || readerBox.value.status == .failed || writerBox.value.status == .failed {
+                    let errMsg = writerBox.value.error?.localizedDescription
+                        ?? readerBox.value.error?.localizedDescription
+                        ?? "写入中断"
                     writerBox.value.cancelWriting()
-                    continuation.resume(throwing: VideoProcessingError.exportFailed(readerBox.value.error?.localizedDescription ?? "读取中断"))
+                    continuation.resume(throwing: VideoProcessingError.exportFailed(errMsg))
                     return
                 }
                 writerBox.value.finishWriting {

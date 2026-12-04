@@ -251,7 +251,12 @@ public final class CaptureViewModel: ObservableObject {
         onShowCaptureTab?()
     }
 
+    public func loadImageForAnnotation(_ cgImage: CGImage, title: String) {
+        loadNewImage(cgImage, title: title, autoCopy: false, autoSave: false)
+    }
+
     private func loadNewImage(_ cgImage: CGImage, title: String, autoCopy: Bool, autoSave: Bool) {
+        persistCurrentAnnotationsToHistory()
         let item = CaptureHistoryItem(baseImage: cgImage, title: title)
         history.insert(item, at: 0)
         if history.count > 16 {
@@ -279,13 +284,29 @@ public final class CaptureViewModel: ObservableObject {
         scheduleSizeEstimate()
     }
 
+    private func persistCurrentAnnotationsToHistory() {
+        guard let curID = selectedHistoryID,
+              let idx = history.firstIndex(where: { $0.id == curID }) else { return }
+        history[idx].annotations = annotations
+        history[idx].redoStack = redoStack
+        history[idx].savedURL = lastSavedURL
+    }
+
     public func selectHistoryItem(_ item: CaptureHistoryItem) {
+        guard selectedHistoryID != item.id else { return }
+        persistCurrentAnnotationsToHistory()
         selectedHistoryID = item.id
         currentImage = item.baseImage
         currentTitle = item.title
-        annotations = []
-        redoStack = []
-        lastSavedURL = item.savedURL
+        if let fresh = history.first(where: { $0.id == item.id }) {
+            annotations = fresh.annotations
+            redoStack = fresh.redoStack
+            lastSavedURL = fresh.savedURL
+        } else {
+            annotations = item.annotations
+            redoStack = item.redoStack
+            lastSavedURL = item.savedURL
+        }
         errorMessage = nil
         scheduleSizeEstimate()
     }

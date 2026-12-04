@@ -58,25 +58,38 @@ public final class ScreenRecorderEngine: NSObject, @unchecked Sendable {
     private var stream: SCStream?
     private var assetWriter: AVAssetWriter?
     private var videoInput: AVAssetWriterInput?
-    private var audioInput: AVAssetWriterInput?
+    private var systemAudioInput: AVAssetWriterInput?
+    private var micAudioInput: AVAssetWriterInput?
     private var sessionStarted = false
+    private var isStarting = false
     private var isStopping = false
     private var currentOutputURL: URL?
 
     public var onError: (@Sendable (Error) -> Void)?
 
     public var isRecording: Bool {
-        stateLock.lock()
-        defer { stateLock.unlock() }
-        return stream != nil && !isStopping
+        stateLock.withLock {
+            (stream != nil || isStarting) && !isStopping
+        }
     }
 
     public func startRecording(
         config: ScreenRecordingConfiguration,
         excludingWindowNumbers: [Int] = []
     ) async throws -> CGSize {
-        guard !isRecording else {
+        let canBegin = stateLock.withLock { () -> Bool in
+            guard stream == nil && !isStarting && !isStopping else { return false }
+            isStarting = true
+            return true
+        }
+        guard canBegin else {
             throw ScreenRecorderError.alreadyRecording
+        }
+        var didCommitStart = false
+        defer {
+            if !didCommitStart {
+                stateLock.withLock { isStarting = false }
+            }
         }
 
         let content: SCShareableContent
@@ -153,9 +166,8 @@ public final class ScreenRecorderEngine: NSObject, @unchecked Sendable {
         }
         writer.add(vInput)
 
-        var aInput: AVAssetWriterInput?
-        let wantsAudio = config.captureSystemAudio || config.captureMicrophone
-        if wantsAudio {
+        var sysAudioIn: AVAssetWriterInput?
+        if config.captureSystemAudio {
             let audio = AVAssetWriterInput(
                 mediaType: .audio,
                 outputSettings: [
@@ -168,7 +180,26 @@ public final class ScreenRecorderEngine: NSObject, @unchecked Sendable {
             audio.expectsMediaDataInRealTime = true
             if writer.canAdd(audio) {
                 writer.add(audio)
-                aInput = audio
+                sysAudioIn = audio
+            }
+        }
+
+        var micIn: AVAssetWriterInput?
+        if #available(macOS 15.0, *), config.captureMicrophone {
+            // Separate AAC audio track so overlapping system audio & mic timestamps never collide!
+            let mic = AVAssetWriterInput(
+                mediaType: .audio,
+                outputSettings: [
+                    AVFormatIDKey: kAudioFormatMPEG4AAC,
+                    AVNumberOfChannelsKey: 1,
+                    AVSampleRateKey: 48_000,
+                    AVEncoderBitRateKey: 96_000
+                ]
+            )
+            mic.expectsMediaDataInRealTime = true
+            if writer.canAdd(mic) {
+                writer.add(mic)
+                micIn = mic
             }
         }
 
@@ -202,11 +233,14 @@ public final class ScreenRecorderEngine: NSObject, @unchecked Sendable {
         stateLock.withLock {
             self.assetWriter = writer
             self.videoInput = vInput
-            self.audioInput = aInput
+            self.systemAudioInput = sysAudioIn
+            self.micAudioInput = micIn
             self.sessionStarted = false
             self.isStopping = false
             self.currentOutputURL = outputURL
             self.stream = scStream
+            self.isStarting = false
+            didCommitStart = true
         }
 
         do {
@@ -224,8 +258,10 @@ public final class ScreenRecorderEngine: NSObject, @unchecked Sendable {
                 self.stream = nil
                 self.assetWriter = nil
                 self.videoInput = nil
-                self.audioInput = nil
+                self.systemAudioInput = nil
+                self.micAudioInput = nil
                 self.currentOutputURL = nil
+                self.isStarting = false
             }
             throw ScreenRecorderError.recordingFailed(error.localizedDescription)
         }
@@ -234,9 +270,10 @@ public final class ScreenRecorderEngine: NSObject, @unchecked Sendable {
     }
 
     public func stopRecording() async throws -> URL {
-        let (activeStream, writer, vInput, aInput, outputURL): (SCStream?, AVAssetWriter?, AVAssetWriterInput?, AVAssetWriterInput?, URL?) = stateLock.withLock {
+        let (activeStream, writer, vInput, sysAudioIn, micIn, outputURL): (SCStream?, AVAssetWriter?, AVAssetWriterInput?, AVAssetWriterInput?, AVAssetWriterInput?, URL?) = stateLock.withLock {
+            guard !isStopping else { return (nil, nil, nil, nil, nil, nil) }
             isStopping = true
-            return (stream, assetWriter, videoInput, audioInput, currentOutputURL)
+            return (stream, assetWriter, videoInput, systemAudioInput, micAudioInput, currentOutputURL)
         }
 
         if let s = activeStream {
@@ -257,8 +294,10 @@ public final class ScreenRecorderEngine: NSObject, @unchecked Sendable {
                 self.stream = nil
                 self.assetWriter = nil
                 self.videoInput = nil
-                self.audioInput = nil
+                self.systemAudioInput = nil
+                self.micAudioInput = nil
                 self.sessionStarted = false
+                self.isStarting = false
                 self.isStopping = false
                 self.currentOutputURL = nil
             }
@@ -274,7 +313,8 @@ public final class ScreenRecorderEngine: NSObject, @unchecked Sendable {
         }
 
         vInput?.markAsFinished()
-        aInput?.markAsFinished()
+        sysAudioIn?.markAsFinished()
+        micIn?.markAsFinished()
 
         final class WriterRef: @unchecked Sendable {
             let writer: AVAssetWriter
@@ -312,7 +352,7 @@ extension ScreenRecorderEngine: SCStreamOutput, SCStreamDelegate {
         }
 
         stateLock.lock()
-        guard !isStopping, let writer = assetWriter, writer.status == .writing else {
+        guard !isStopping, stream === self.stream, let writer = assetWriter, writer.status == .writing else {
             stateLock.unlock()
             return
         }
@@ -328,7 +368,8 @@ extension ScreenRecorderEngine: SCStreamOutput, SCStreamDelegate {
             sessionStarted = true
         }
         let vIn = videoInput
-        let aIn = audioInput
+        let sysIn = systemAudioInput
+        let micIn = micAudioInput
         stateLock.unlock()
 
         switch type {
@@ -337,19 +378,35 @@ extension ScreenRecorderEngine: SCStreamOutput, SCStreamDelegate {
                 vIn.append(sampleBuffer)
             }
         case .audio:
-            if let aIn = aIn, aIn.isReadyForMoreMediaData {
-                aIn.append(sampleBuffer)
+            if let sysIn = sysIn, sysIn.isReadyForMoreMediaData {
+                sysIn.append(sampleBuffer)
             }
         default:
             if #available(macOS 15.0, *), type == .microphone {
-                if let aIn = aIn, aIn.isReadyForMoreMediaData {
-                    aIn.append(sampleBuffer)
+                if let micIn = micIn, micIn.isReadyForMoreMediaData {
+                    micIn.append(sampleBuffer)
                 }
             }
         }
     }
 
     public func stream(_ stream: SCStream, didStopWithError error: Error) {
+        // Always release session state so future recordings are never stuck in `alreadyRecording`!
+        let writerToCancel: AVAssetWriter? = stateLock.withLock {
+            guard self.stream === stream else { return nil }
+            let w = self.assetWriter
+            self.stream = nil
+            self.assetWriter = nil
+            self.videoInput = nil
+            self.systemAudioInput = nil
+            self.micAudioInput = nil
+            self.sessionStarted = false
+            self.isStarting = false
+            self.isStopping = false
+            self.currentOutputURL = nil
+            return w
+        }
+        writerToCancel?.cancelWriting()
         onError?(error)
     }
 }

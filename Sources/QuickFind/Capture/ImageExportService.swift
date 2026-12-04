@@ -520,11 +520,24 @@ public enum ImageExportService {
         process.arguments = arguments
         let stderrPipe = Pipe()
         process.standardError = stderrPipe
+        process.standardOutput = FileHandle.nullDevice
+
+        final class DataBox: @unchecked Sendable { var data = Data() }
+        let errBox = DataBox()
+        let readGroup = DispatchGroup()
+        readGroup.enter()
+
         try process.run()
+        // Drain stderr concurrently while the child runs so a verbose encoder never deadlocks on a full pipe!
+        DispatchQueue.global(qos: .utility).async {
+            errBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            readGroup.leave()
+        }
         process.waitUntilExit()
+        readGroup.wait()
+
         guard process.terminationStatus == 0 else {
-            let errData = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-            let errMsg = String(data: errData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit \(process.terminationStatus)"
+            let errMsg = String(data: errBox.data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit \(process.terminationStatus)"
             throw ImageExportError.encodingFailed(errMsg)
         }
     }

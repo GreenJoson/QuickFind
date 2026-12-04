@@ -536,12 +536,12 @@ private struct TrimTimelineBar: View {
                     .frame(width: max(4, endX - startX), height: geo.size.height - 2)
                     .offset(x: startX)
 
-                // Start handle
+                // Start handle (using named timeline coordinate space so drag math is exact)
                 trimHandle(isStart: true)
                     .frame(width: handleWidth, height: geo.size.height)
                     .offset(x: startX - handleWidth)
                     .gesture(
-                        DragGesture(minimumDistance: 0)
+                        DragGesture(minimumDistance: 0, coordinateSpace: .named("trimTimeline"))
                             .onChanged { value in
                                 let x = value.location.x - handleWidth
                                 let frac = max(0, min(1, x / usableW))
@@ -557,7 +557,7 @@ private struct TrimTimelineBar: View {
                     .frame(width: handleWidth, height: geo.size.height)
                     .offset(x: endX)
                     .gesture(
-                        DragGesture(minimumDistance: 0)
+                        DragGesture(minimumDistance: 0, coordinateSpace: .named("trimTimeline"))
                             .onChanged { value in
                                 let x = value.location.x - handleWidth
                                 let frac = max(0, min(1, x / usableW))
@@ -568,6 +568,7 @@ private struct TrimTimelineBar: View {
                             }
                     )
             }
+            .coordinateSpace(name: "trimTimeline")
         }
     }
 

@@ -131,16 +131,23 @@ public enum ScreenCaptureService {
 
     /// Crops the selected region directly from a previously captured display freeze-frame CGImage.
     public static func cropFreezeFrame(_ freezeImage: CGImage, region: SelectedScreenRegion) -> CGImage? {
-        let scale = region.backingScaleFactor
-        let r = region.displayLocalRectTopLeft
-        let pixelRect = CGRect(
-            x: max(0, floor(r.minX * scale)),
-            y: max(0, floor(r.minY * scale)),
-            width: max(2, ceil(r.width * scale)),
-            height: max(2, ceil(r.height * scale))
-        ).intersection(CGRect(x: 0, y: 0, width: freezeImage.width, height: freezeImage.height))
+        let scale = max(1.0, region.backingScaleFactor)
+        let displayBoundsPts = CGRect(
+            x: 0,
+            y: 0,
+            width: CGFloat(freezeImage.width) / scale,
+            height: CGFloat(freezeImage.height) / scale
+        )
+        let clampedPts = region.displayLocalRectTopLeft.intersection(displayBoundsPts)
+        guard !clampedPts.isNull, clampedPts.width >= 2, clampedPts.height >= 2 else { return nil }
 
-        guard !pixelRect.isNull, pixelRect.width >= 2, pixelRect.height >= 2 else { return nil }
+        let minX = max(0, floor(clampedPts.minX * scale))
+        let minY = max(0, floor(clampedPts.minY * scale))
+        let maxX = min(CGFloat(freezeImage.width), ceil(clampedPts.maxX * scale))
+        let maxY = min(CGFloat(freezeImage.height), ceil(clampedPts.maxY * scale))
+        let pixelRect = CGRect(x: minX, y: minY, width: max(0, maxX - minX), height: max(0, maxY - minY))
+
+        guard pixelRect.width >= 2, pixelRect.height >= 2 else { return nil }
         return freezeImage.cropping(to: pixelRect)
     }
 
@@ -154,7 +161,7 @@ public enum ScreenCaptureService {
             throw ScreenCaptureError.permissionDenied
         }
 
-        guard let scDisplay = content.displays.first(where: { $0.displayID == region.displayID }) ?? content.displays.first else {
+        guard let scDisplay = content.displays.first(where: { $0.displayID == region.displayID }) else {
             throw ScreenCaptureError.displayNotFound
         }
 
@@ -570,19 +577,24 @@ public final class CaptureCountdownHUD {
                 try? await Task.sleep(nanoseconds: 1_000_000_000)
             }
             guard !Task.isCancelled else { return }
-            self?.cancel()
-            // Brief frame delay so the countdown pill vanishes before freeze-frame capture
+            self?.hideWindow()
+            // Brief frame delay so the countdown pill vanishes before freeze-frame capture (without cancelling self!)
             try? await Task.sleep(nanoseconds: 70_000_000)
             guard !Task.isCancelled else { return }
+            self?.countdownTask = nil
             completion()
         }
+    }
+
+    private func hideWindow() {
+        window?.orderOut(nil)
+        window = nil
+        label = nil
     }
 
     public func cancel() {
         countdownTask?.cancel()
         countdownTask = nil
-        window?.orderOut(nil)
-        window = nil
-        label = nil
+        hideWindow()
     }
 }

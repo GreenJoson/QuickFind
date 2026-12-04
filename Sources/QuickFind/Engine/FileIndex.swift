@@ -207,6 +207,9 @@ public final class FileIndex: @unchecked Sendable {
                     self.isIndexing = false
                     self.lastIndexedAt = Date()
                     self.lastDurationSeconds = CFAbsoluteTimeGetCurrent() - startTime
+                } else {
+                    // Never leave stale index mappings pointing to swapped entries during incremental scan
+                    self.pathToIndex.removeAll(keepingCapacity: true)
                 }
                 self.lock.unlock()
 
@@ -326,7 +329,8 @@ public final class FileIndex: @unchecked Sendable {
                     guard startIdx < endIdx else { return }
 
                     var localTop: [SearchMatch] = []
-                    localTop.reserveCapacity(min(limit * 2, 512))
+                    localTop.reserveCapacity(min(limit * 4, 512))
+                    var localMinScore = Int.min
                     var localTotal = 0
 
                     for i in startIdx..<endIdx {
@@ -345,16 +349,15 @@ public final class FileIndex: @unchecked Sendable {
                         let entry = snapshot[i]
                         if let (score, ranges) = compiled.match(entry: entry, options: options) {
                             localTotal += 1
-                            if localTop.count < limit * 3 {
+                            if localTop.count < limit * 2 || score >= localMinScore {
                                 localTop.append(SearchMatch(entry: entry, score: score, highlightRanges: ranges))
-                            } else if score > (localTop.last?.score ?? Int.min) {
-                                localTop.append(SearchMatch(entry: entry, score: score, highlightRanges: ranges))
-                                if localTop.count >= limit * 5 {
+                                if localTop.count >= limit * 4 {
                                     localTop.sort { lhs, rhs in
                                         if lhs.score != rhs.score { return lhs.score > rhs.score }
                                         return lhs.entry.name.count < rhs.entry.name.count
                                     }
                                     localTop.removeSubrange(limit..<localTop.count)
+                                    localMinScore = localTop.last?.score ?? Int.min
                                 }
                             }
                         }
@@ -836,9 +839,11 @@ public final class FileIndex: @unchecked Sendable {
 
     private static func isExcludedPath(_ path: String, config: IndexConfig) -> Bool {
         let components = path.split(separator: "/").map(String.init)
-        for comp in components {
+        for (idx, comp) in components.enumerated() {
             if config.excludedNames.contains(comp) { return true }
             if !config.includeHiddenFiles && comp.hasPrefix(".") { return true }
+            // Skip files nested inside bundles (.app, .framework, .xcodeproj, etc.), matching full BFS scan
+            if idx < components.count - 1 && isSkippedBundle(comp) { return true }
         }
         return isExcludedSubpath(path, config: config)
     }
