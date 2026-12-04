@@ -21,7 +21,8 @@ let package = Package(
                 .linkedFramework("ServiceManagement"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("AVKit"),
-                .linkedFramework("ScreenCaptureKit")
+                .linkedFramework("ScreenCaptureKit"),
+                .linkedFramework("QuickLookThumbnailing")
             ]
         ),
         .testTarget(

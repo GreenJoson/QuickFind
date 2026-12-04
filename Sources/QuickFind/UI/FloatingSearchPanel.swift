@@ -15,6 +15,7 @@ final class QuickLookPreviewItem: NSObject, QLPreviewItem {
 final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     private var quickLookURL: URL?
     private weak var previousApp: NSRunningApplication?
+    private var preZoomFrame: NSRect?
 
     var shouldAutoDismissOnResignKey: Bool = true
     var preferredSize: CGSize = WorkspaceTab.search.preferredWindowSize
@@ -122,7 +123,38 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
 
         let newFrame = NSRect(x: newX, y: newY, width: w, height: h)
         if abs(newFrame.width - frame.width) > 2 || abs(newFrame.height - frame.height) > 2 {
+            preZoomFrame = nil
             setFrame(newFrame, display: true, animate: animate)
+        }
+    }
+
+    /// Green traffic light: toggles between full visible screen workspace and previous window size.
+    func toggleZoomWorkspace() {
+        let targetScreen = self.screen ?? NSScreen.main
+        guard let vf = targetScreen?.visibleFrame else { return }
+        let fullFrame = vf.insetBy(dx: 12, dy: 12)
+
+        if let restore = preZoomFrame {
+            preZoomFrame = nil
+            setFrame(restore, display: true, animate: true)
+        } else {
+            let alreadyMax = abs(frame.width - fullFrame.width) < 24 && abs(frame.height - fullFrame.height) < 24
+            if alreadyMax {
+                resizeKeepingCentered(to: preferredSize, animate: true)
+            } else {
+                preZoomFrame = frame
+                setFrame(fullFrame, display: true, animate: true)
+            }
+        }
+    }
+
+    /// Yellow traffic light: if currently maximized, shrinks back to normal size; otherwise minimizes cleanly to the top status bar.
+    func minimizeOrShrink() {
+        if let restore = preZoomFrame {
+            preZoomFrame = nil
+            setFrame(restore, display: true, animate: true)
+        } else {
+            dismissPanel(restorePreviousApp: true)
         }
     }
 
@@ -174,14 +206,15 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
             return true
         }
 
-        // ⌃ + 1..5 switches primary sidebar tabs without colliding with ⌘1..5 translation copy
+        // ⌃ + 1..6 switches primary sidebar tabs without colliding with ⌘1..5 translation copy
         if flags == .control {
             switch chars {
             case "1": onSelectTab?(.search); return true
             case "2": onSelectTab?(.translate); return true
-            case "3": onSelectTab?(.capture); return true
-            case "4": onSelectTab?(.recorder); return true
-            case "5": onSelectTab?(.cleaner); return true
+            case "3": onSelectTab?(.viewer); return true
+            case "4": onSelectTab?(.capture); return true
+            case "5": onSelectTab?(.recorder); return true
+            case "6": onSelectTab?(.cleaner); return true
             default: break
             }
         }

@@ -302,6 +302,9 @@ public final class AppSettings: ObservableObject {
         static let recordingCaptureSystemAudio = "qf.rec.captureSystemAudio"
         static let recordingCaptureMicrophone = "qf.rec.captureMicrophone"
         static let recordingExportPreset = "qf.rec.exportPreset"
+        static let viewerBackgroundHex = "qf.viewer.bgHex"
+        static let viewerUseCheckerboard = "qf.viewer.checkerboard"
+        static let viewerSlideshowSeconds = "qf.viewer.slideshowSec"
     }
 
     public static let defaultExcludedNames: [String] = [
@@ -515,6 +518,21 @@ public final class AppSettings: ObservableObject {
         didSet { defaults.set(recordingExportPreset, forKey: Keys.recordingExportPreset) }
     }
 
+    // MARK: - Image Viewer Settings
+
+    /// Hex string e.g. "#000000" (default pure black)
+    @Published public var viewerBackgroundHex: String {
+        didSet { defaults.set(viewerBackgroundHex, forKey: Keys.viewerBackgroundHex) }
+    }
+
+    @Published public var viewerUseCheckerboard: Bool {
+        didSet { defaults.set(viewerUseCheckerboard, forKey: Keys.viewerUseCheckerboard) }
+    }
+
+    @Published public var viewerSlideshowSeconds: Double {
+        didSet { defaults.set(viewerSlideshowSeconds, forKey: Keys.viewerSlideshowSeconds) }
+    }
+
     @Published public var hotkeyRegistrationOK: Bool = true
 
     public var onHotkeyChanged: ((HotkeyPreset) -> Void)?
@@ -604,6 +622,10 @@ public final class AppSettings: ObservableObject {
         self.recordingCaptureSystemAudio = defaults.object(forKey: Keys.recordingCaptureSystemAudio) as? Bool ?? true
         self.recordingCaptureMicrophone = defaults.object(forKey: Keys.recordingCaptureMicrophone) as? Bool ?? false
         self.recordingExportPreset = defaults.string(forKey: Keys.recordingExportPreset) ?? "balanced"
+        self.viewerBackgroundHex = defaults.string(forKey: Keys.viewerBackgroundHex) ?? "#000000"
+        self.viewerUseCheckerboard = defaults.object(forKey: Keys.viewerUseCheckerboard) as? Bool ?? false
+        let savedSlide = defaults.double(forKey: Keys.viewerSlideshowSeconds)
+        self.viewerSlideshowSeconds = savedSlide >= 1.0 ? savedSlide : 3.0
     }
 
     public func ensureCaptureSaveDirectoryExists() -> URL {
