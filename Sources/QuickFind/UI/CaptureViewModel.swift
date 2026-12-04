@@ -56,9 +56,12 @@ public final class CaptureViewModel: ObservableObject {
             scheduleSizeEstimate()
         }
     }
-    @Published public var hideMainWindowOnCapture: Bool {
-        didSet {
-            settings.captureHideMainWindow = hideMainWindowOnCapture
+    public var hideMainWindowOnCapture: Bool {
+        get { settings.captureHideMainWindow }
+        set {
+            guard settings.captureHideMainWindow != newValue else { return }
+            objectWillChange.send()
+            settings.captureHideMainWindow = newValue
         }
     }
 
@@ -87,7 +90,6 @@ public final class CaptureViewModel: ObservableObject {
         self.compressionMode = s.captureCompressionEnabled ? .compressed : .original
         self.compressionQuality = s.captureCompressionQuality
         self.compressionScale = s.captureCompressionScale
-        self.hideMainWindowOnCapture = s.captureHideMainWindow
         self.watermark = WatermarkConfig(
             enabled: false,
             text: s.captureWatermarkText.isEmpty ? "QuickFind" : s.captureWatermarkText,

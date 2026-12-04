@@ -3,6 +3,7 @@ import SwiftUI
 
 struct CaptureStudioView: View {
     @ObservedObject var viewModel: CaptureViewModel
+    @ObservedObject private var settings = AppSettings.shared
 
     @State private var showWatermarkPopover: Bool = false
     @State private var customColor: Color = .red
@@ -82,10 +83,10 @@ struct CaptureStudioView: View {
                 .fixedSize()
                 .help("3 秒倒计时后定格屏幕，适合截取展开的下拉菜单或悬停气泡")
 
-                Toggle("截图隐藏自身", isOn: $viewModel.hideMainWindowOnCapture)
+                Toggle("截图隐藏自身", isOn: $settings.captureHideMainWindow)
                     .toggleStyle(.checkbox)
                     .font(.system(size: 11.5))
-                    .help("取消勾选后可直接对 QuickFind 自身窗口截图")
+                    .help("关闭时（默认）可直接对 QuickFind 自身窗口截图；开启时截图前自动退到后台")
 
                 Button {
                     viewModel.pasteFromClipboard()

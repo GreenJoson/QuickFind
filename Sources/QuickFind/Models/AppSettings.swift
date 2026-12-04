@@ -576,6 +576,11 @@ public final class AppSettings: ObservableObject {
             defaults.set(false, forKey: Keys.includeHiddenFiles)
             defaults.set(3, forKey: Keys.defaultsVersion)
         }
+        if savedVersion < 4 {
+            // Default to keeping QuickFind visible on screenshot so users can freely capture QuickFind itself or any other window
+            defaults.set(false, forKey: Keys.captureHideMainWindow)
+            defaults.set(4, forKey: Keys.defaultsVersion)
+        }
 
         self.indexedPaths = defaults.stringArray(forKey: Keys.indexedPaths) ?? [home]
         self.excludedNames = defaults.stringArray(forKey: Keys.excludedNames) ?? Self.defaultExcludedNames
@@ -610,7 +615,7 @@ public final class AppSettings: ObservableObject {
         self.captureDefaultFormat = defaults.string(forKey: Keys.captureDefaultFormat) ?? "png"
         self.captureAutoCopyToClipboard = defaults.object(forKey: Keys.captureAutoCopyToClipboard) as? Bool ?? true
         self.captureAutoSaveToFolder = defaults.object(forKey: Keys.captureAutoSaveToFolder) as? Bool ?? false
-        self.captureHideMainWindow = defaults.object(forKey: Keys.captureHideMainWindow) as? Bool ?? true
+        self.captureHideMainWindow = defaults.object(forKey: Keys.captureHideMainWindow) as? Bool ?? false
         self.captureCompressionEnabled = defaults.object(forKey: Keys.captureCompressionEnabled) as? Bool ?? false
         let savedQuality = defaults.double(forKey: Keys.captureCompressionQuality)
         self.captureCompressionQuality = savedQuality > 0.05 ? savedQuality : 0.82
