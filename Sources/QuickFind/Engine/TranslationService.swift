@@ -488,13 +488,8 @@ public final class TranslationService: @unchecked Sendable {
         }
 
         let rawBase = provider.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        // Never fall back an empty Base URL to another vendor (prevents leaking one vendor's API Key to DeepSeek!)
-        let resolvedBase: String
-        if !rawBase.isEmpty {
-            resolvedBase = rawBase
-        } else if provider.id != "custom", let presetBase = AIProviderPreset.preset(for: provider.id)?.defaultBaseURL, !presetBase.isEmpty {
-            resolvedBase = presetBase.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-        } else {
+        // Never silently fall back an empty Base URL to any preset (users can explicitly click "恢复默认" in Preferences!)
+        guard !rawBase.isEmpty else {
             return TranslationResult(
                 engine: .deepseek,
                 providerTitle: badgeTitle,
@@ -502,9 +497,10 @@ public final class TranslationService: @unchecked Sendable {
                 text: "",
                 targetLang: target.rawValue,
                 elapsedMs: 0,
-                error: "请先填写 \(provider.name) 的 Base URL"
+                error: "请先在偏好设置填写 \(provider.name) 的 Base URL（或点击「恢复默认」）"
             )
         }
+        let resolvedBase = rawBase
 
         let endpointString = resolvedBase.hasSuffix("/chat/completions")
             ? resolvedBase

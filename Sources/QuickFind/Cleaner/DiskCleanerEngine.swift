@@ -875,16 +875,25 @@ public final class DiskCleanerEngine: @unchecked Sendable {
 
         let dirFD = dirfd(dir)
         var failedCount = 0
-        while let ent = readdir(dir) {
+        var enumError: Int32 = 0
+        while true {
+            errno = 0
+            guard let ent = readdir(dir) else {
+                enumError = errno
+                break
+            }
             let name = withUnsafePointer(to: &ent.pointee.d_name) { ptr in
                 ptr.withMemoryRebound(to: CChar.self, capacity: Int(ent.pointee.d_namlen) + 1) {
                     String(cString: $0)
                 }
             }
             if name == "." || name == ".." { continue }
-            if !removeRelativeEntry(parentFD: dirFD, name: name) {
+            if !Self.removeRelativeEntry(parentFD: dirFD, name: name) {
                 failedCount += 1
             }
+        }
+        if enumError != 0 {
+            return "读取系统废纸篓失败（\(String(cString: strerror(enumError)))）"
         }
         if failedCount > 0 {
             return "系统废纸篓有 \(failedCount) 项因权限或占用未能清空"
@@ -892,7 +901,7 @@ public final class DiskCleanerEngine: @unchecked Sendable {
         return nil
     }
 
-    private func removeRelativeEntry(parentFD: Int32, name: String) -> Bool {
+    private static func removeRelativeEntry(parentFD: Int32, name: String) -> Bool {
         var st = stat()
         guard fstatat(parentFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
             return errno == ENOENT
@@ -906,7 +915,12 @@ public final class DiskCleanerEngine: @unchecked Sendable {
             }
             let subFD = dirfd(subDir)
             var allOk = true
-            while let ent = readdir(subDir) {
+            while true {
+                errno = 0
+                guard let ent = readdir(subDir) else {
+                    if errno != 0 { allOk = false }
+                    break
+                }
                 let childName = withUnsafePointer(to: &ent.pointee.d_name) { ptr in
                     ptr.withMemoryRebound(to: CChar.self, capacity: Int(ent.pointee.d_namlen) + 1) {
                         String(cString: $0)
@@ -923,6 +937,84 @@ public final class DiskCleanerEngine: @unchecked Sendable {
         } else {
             return unlinkat(parentFD, name, 0) == 0
         }
+    }
+
+    /// Runs strictly inside the elevated QuickFind helper invocation (`--qf-privileged-app-remove`).
+    /// Performs 100% FD-pinned (`O_DIRECTORY | O_NOFOLLOW`, `fstatat`, `mkdirat`, `renameatx_np(..., RENAME_EXCL)`, `fchown`, `unlinkat`)
+    /// operations so path-based TOCTOU is eliminated completely.
+    public static func runPrivilegedHelperCLI(arguments: [String]) -> Int32 {
+        guard arguments.count >= 8, (arguments.count - 6) % 2 == 0 else { return 2 }
+        let mode = arguments[0]
+        let expectedAppsId = arguments[1]
+        let trashPath = arguments[2]
+        let expectedTrashId = arguments[3]
+        guard let uidVal = UInt32(arguments[4]), let gidVal = UInt32(arguments[5]) else { return 2 }
+
+        let appsFD = open("/Applications", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard appsFD >= 0 else { return 11 }
+        defer { close(appsFD) }
+        var appsSt = stat()
+        guard fstat(appsFD, &appsSt) == 0, "\(appsSt.st_dev):\(appsSt.st_ino)" == expectedAppsId else { return 11 }
+
+        var trashFD: Int32 = -1
+        if mode == "trash" {
+            trashFD = open(trashPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard trashFD >= 0 else { return 12 }
+            var tSt = stat()
+            guard fstat(trashFD, &tSt) == 0,
+                  "\(tSt.st_dev):\(tSt.st_ino)" == expectedTrashId,
+                  tSt.st_uid == uidVal else {
+                close(trashFD)
+                return 12
+            }
+        }
+        defer { if trashFD >= 0 { close(trashFD) } }
+
+        var idx = 6
+        while idx + 1 < arguments.count {
+            let appName = arguments[idx]
+            let expectedId = arguments[idx + 1]
+            idx += 2
+
+            guard !appName.isEmpty, !appName.contains("/"), appName != ".", appName != "..", appName.hasSuffix(".app") else {
+                return 13
+            }
+
+            var targetSt = stat()
+            guard fstatat(appsFD, appName, &targetSt, AT_SYMLINK_NOFOLLOW) == 0,
+                  "\(targetSt.st_dev):\(targetSt.st_ino)" == expectedId else {
+                return 14
+            }
+
+            if mode == "permanent" {
+                guard removeRelativeEntry(parentFD: appsFD, name: appName) else { return 15 }
+            } else if mode == "trash" {
+                let stageName = "QuickFind_Trashed_\(UUID().uuidString)"
+                // 1. Create exclusive root-owned staging dir via pinned trashFD (cannot follow symlink or collide)
+                guard mkdirat(trashFD, stageName, 0o700) == 0 else { return 16 }
+                let stageFD = openat(trashFD, stageName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                guard stageFD >= 0 else {
+                    _ = unlinkat(trashFD, stageName, AT_REMOVEDIR)
+                    return 16
+                }
+                // 2. Atomically move app bundle FD-to-FD exclusively (RENAME_EXCL)
+                let moved = renameatx_np(appsFD, appName, stageFD, appName, UInt32(RENAME_EXCL)) == 0
+                if !moved {
+                    close(stageFD)
+                    _ = unlinkat(trashFD, stageName, AT_REMOVEDIR)
+                    return 17
+                }
+                // 3. ONLY AFTER move succeeds, hand staging directory ownership to user via pinned FD!
+                _ = fchown(stageFD, uidVal, gidVal)
+                var verifySt = stat()
+                let present = fstatat(stageFD, appName, &verifySt, AT_SYMLINK_NOFOLLOW) == 0
+                close(stageFD)
+                guard present else { return 18 }
+            } else {
+                return 2
+            }
+        }
+        return 0
     }
 
     private func isSymlinkAtPath(_ path: String) -> Bool {
@@ -968,8 +1060,13 @@ public final class DiskCleanerEngine: @unchecked Sendable {
         let safeCandidates = candidates.filter { isEligibleForPrivilegedAppRemoval($0.stdPath) }
         guard !safeCandidates.isEmpty else { return "路径未通过安全校验" }
 
-        // Capture exact (dev:ino) of /Applications and ~/.Trash BEFORE privilege elevation so the privileged script
-        // verifies non-symlink identity AND uses an atomic `mkdir` staging directory (POSIX O_EXCL) when moving to Trash!
+        guard let helperExec = Bundle.main.executablePath,
+              FileManager.default.isExecutableFile(atPath: helperExec) else {
+            return "无法定位 QuickFind 提权辅助程序路径"
+        }
+
+        // Capture exact (dev:ino) of /Applications and ~/.Trash BEFORE privilege elevation;
+        // the elevated helper re-opens both with O_DIRECTORY | O_NOFOLLOW and executes strictly via directory FDs!
         var appsSt = stat()
         guard lstat("/Applications", &appsSt) == 0, (appsSt.st_mode & S_IFMT) == S_IFDIR else {
             return "无法校验 /Applications 目录身份"
@@ -977,7 +1074,7 @@ public final class DiskCleanerEngine: @unchecked Sendable {
         let expectedAppsId = "\(appsSt.st_dev):\(appsSt.st_ino)"
 
         let trashPath = home + "/.Trash"
-        var expectedTrashId = ""
+        var expectedTrashId = "0:0"
         if !permanent {
             var trashSt = stat()
             guard lstat(trashPath, &trashSt) == 0, (trashSt.st_mode & S_IFMT) == S_IFDIR else {
@@ -986,38 +1083,24 @@ public final class DiskCleanerEngine: @unchecked Sendable {
             expectedTrashId = "\(trashSt.st_dev):\(trashSt.st_ino)"
         }
 
-        let trashQuoted = Self.shellSingleQuote(trashPath)
         let uid = getuid()
         let gid = getgid()
-        var steps: [String] = [
-            // Guard /Applications itself is a real directory matching its exact pre-authorized dev:ino
-            "[ -d '/Applications' ] && [ ! -L '/Applications' ] && [ \"$(/usr/bin/stat -f '%d:%i' '/Applications' 2>/dev/null)\" = '\(expectedAppsId)' ] || exit 11"
+        var argv: [String] = [
+            helperExec,
+            "--qf-privileged-app-remove",
+            permanent ? "permanent" : "trash",
+            expectedAppsId,
+            trashPath,
+            expectedTrashId,
+            "\(uid)",
+            "\(gid)"
         ]
-        if !permanent {
-            steps.append(
-                "[ -d \(trashQuoted) ] && [ ! -L \(trashQuoted) ] && [ \"$(/usr/bin/stat -f '%d:%i' -- \(trashQuoted) 2>/dev/null)\" = '\(expectedTrashId)' ] || exit 12"
-            )
-        }
-
         for item in safeCandidates {
-            let src = Self.shellSingleQuote(item.stdPath)
-            let expectedId = "\(item.dev):\(item.ino)"
-            let checkInode = "CUR_ID=$(/usr/bin/stat -f '%d:%i' -- \(src) 2>/dev/null) && [ \"$CUR_ID\" = '\(expectedId)' ]"
-            if permanent {
-                steps.append("\(checkInode) && /bin/rm -rf -- \(src)")
-            } else {
-                let baseName = (item.stdPath as NSString).lastPathComponent
-                let stageDir = "\(trashPath)/QuickFind_Trashed_\(UUID().uuidString)"
-                let stageQuoted = Self.shellSingleQuote(stageDir)
-                let dstQuoted = Self.shellSingleQuote("\(stageDir)/\(baseName)")
-                // `mkdir` is POSIX atomic exclusive (O_EXCL): cannot follow a symlink or collide with any existing Trash item!
-                steps.append(
-                    "\(checkInode) && /bin/mkdir -m 700 -- \(stageQuoted) && /usr/sbin/chown \(uid):\(gid) -- \(stageQuoted) && /bin/mv -n -- \(src) \(dstQuoted) && [ ! -e \(src) ] && [ -e \(dstQuoted) ]"
-                )
-            }
+            argv.append((item.stdPath as NSString).lastPathComponent)
+            argv.append("\(item.dev):\(item.ino)")
         }
 
-        let shellCmd = steps.joined(separator: " && ")
+        let shellCmd = argv.map(Self.shellSingleQuote).joined(separator: " ")
 
         // Escape for AppleScript string literal
         let escapedForAS = shellCmd

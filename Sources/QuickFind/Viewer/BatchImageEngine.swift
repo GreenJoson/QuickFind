@@ -535,12 +535,14 @@ public enum BatchImageEngine {
         originalExtension: String,
         originalFileBytes: Data? = nil,
         wasResized: Bool = false,
+        sourceBitsPerComponent: Int? = nil,
         config: BatchCompressConfig
     ) throws -> CompressionCandidateResult {
         if Task.isCancelled { throw CancellationError() }
         let q = config.lossless ? 1.0 : max(0.20, min(0.96, config.quality))
         let qInt = max(20, min(100, Int(round(q * 100))))
         let lowerExt = originalExtension.lowercased()
+        let effectiveBitsPerComponent = max(cgImage.bitsPerComponent, sourceBitsPerComponent ?? cgImage.bitsPerComponent)
 
         var candidates: [CompressionCandidateResult] = []
 
@@ -555,14 +557,14 @@ public enum BatchImageEngine {
                 }
                 candidates.append(contentsOf: encodeJPEGCandidates(cgImage: cgImage, quality: q))
             case "webp":
-                if config.lossless && cgImage.bitsPerComponent > 8 {
+                if config.lossless && effectiveBitsPerComponent > 8 {
                     throw ImageExportError.encodingFailed("16-bit 图像无法无损转为 8-bit WebP，请使用 PNG")
                 }
                 if let webp = encodeWebPCandidate(cgImage: cgImage, qualityInt: qInt, lossless: config.lossless) {
                     candidates.append(webp)
                 }
             case "avif":
-                if config.lossless && cgImage.bitsPerComponent > 8 {
+                if config.lossless && effectiveBitsPerComponent > 8 {
                     throw ImageExportError.encodingFailed("高位深图像在当前 AVIF 无损模式下已跳过，请使用 PNG 保留完整精度")
                 }
                 if let avif = encodeAVIFCandidate(cgImage: cgImage, qualityInt: qInt, lossless: config.lossless) {
@@ -590,7 +592,7 @@ public enum BatchImageEngine {
             }
 
         case .autoSmallest:
-            let allow8BitLosslessEncoders = !config.lossless || cgImage.bitsPerComponent <= 8
+            let allow8BitLosslessEncoders = !config.lossless || effectiveBitsPerComponent <= 8
             if allow8BitLosslessEncoders,
                let webp = encodeWebPCandidate(cgImage: cgImage, qualityInt: qInt, lossless: config.lossless) {
                 candidates.append(webp)
@@ -624,7 +626,7 @@ public enum BatchImageEngine {
             }
 
         case .webp:
-            if config.lossless && cgImage.bitsPerComponent > 8 {
+            if config.lossless && effectiveBitsPerComponent > 8 {
                 throw ImageExportError.encodingFailed("WebP 无损仅支持 8-bit 通道，高位深原图请改用 PNG 或关闭无损模式")
             }
             if let webp = encodeWebPCandidate(cgImage: cgImage, qualityInt: qInt, lossless: config.lossless) {
@@ -634,7 +636,7 @@ public enum BatchImageEngine {
             }
 
         case .avif:
-            if config.lossless && cgImage.bitsPerComponent > 8 {
+            if config.lossless && effectiveBitsPerComponent > 8 {
                 throw ImageExportError.encodingFailed("高位深原图请改用 PNG 或关闭无损模式以避免位深截断")
             }
             if let avif = encodeAVIFCandidate(cgImage: cgImage, qualityInt: qInt, lossless: config.lossless) {
@@ -833,6 +835,8 @@ public enum BatchImageEngine {
         }
 
         let origSize = CGSize(width: decoded.width, height: decoded.height)
+        // Capture bit depth BEFORE any 8-bit CGContext resize so 16-bit images are accurately detected in lossless mode!
+        let sourceBitsPerComponent = decoded.bitsPerComponent
         let targetDims = computeTargetSize(originalWidth: decoded.width, originalHeight: decoded.height, config: config.resize)
         let wasResized = (targetDims.width != decoded.width || targetDims.height != decoded.height)
 
@@ -867,6 +871,7 @@ public enum BatchImageEngine {
                         originalExtension: effectiveExt,
                         originalFileBytes: origData,
                         wasResized: wasResized,
+                        sourceBitsPerComponent: sourceBitsPerComponent,
                         config: config
                     )
                 }
@@ -915,13 +920,22 @@ public enum BatchImageEngine {
 
                 if Task.isCancelled { throw CancellationError() }
 
-                if sameUnderlyingFile {
-                    // Verify source inode hasn't been replaced externally before overwriting in-place
-                    guard let origId = initialSourceId, let curId = fileIdentity(url), origId.dev == curId.dev && origId.ino == curId.ino else {
-                        throw ImageExportError.encodingFailed("源文件在处理期间已变更，已中止覆盖")
+                if sameUnderlyingFile, let origId = initialSourceId {
+                    // Bind in-place overwrite directly to the verified inode FD (O_RDWR | O_NOFOLLOW + fstat check)
+                    // so a swapped/replaced file at that path can NEVER be overwritten!
+                    if overwriteVerifiedInodeInPlace(url: desiredDest, expectedId: origId, data: best.data) {
+                        destURL = desiredDest
+                    } else {
+                        // Source inode changed or not writable in-place: commit exclusively as a separate file & preserve whatever is there!
+                        var localUsed: Set<String> = []
+                        destURL = try writeExclusiveNewFile(
+                            data: best.data,
+                            in: destDir,
+                            baseName: baseName,
+                            ext: best.fileExtension,
+                            usedKeys: &localUsed
+                        )
                     }
-                    try best.data.write(to: desiredDest, options: .atomic)
-                    destURL = desiredDest
                 } else {
                     // Different extension: commit exclusively (O_CREAT | O_EXCL) so an unrelated existing file is NEVER clobbered!
                     var localUsed: Set<String> = []
@@ -933,13 +947,10 @@ public enum BatchImageEngine {
                         usedKeys: &localUsed
                     )
 
-                    // Only delete original source if its inode STILL matches the pre-processed source and differs from destURL!
-                    if let origId = initialSourceId, let curId = fileIdentity(url),
-                       origId.dev == curId.dev && origId.ino == curId.ino,
-                       !isSameFileOnDisk(destURL, url) {
-                        do {
-                            try FileManager.default.removeItem(at: url)
-                        } catch {
+                    // Only unlink original via FD-pinned directory check if its inode STILL matches pre-processed source
+                    // and differs from destURL; otherwise preserve both safely!
+                    if let origId = initialSourceId, !isSameFileOnDisk(destURL, url) {
+                        if let unlinkErr = unlinkIfInodeMatches(url: url, expectedId: origId) {
                             return BatchItemProcessReport(
                                 sourceURL: url,
                                 outputURL: destURL,
@@ -948,7 +959,7 @@ public enum BatchImageEngine {
                                 originalSize: origSize,
                                 outputSize: CGSize(width: workingImg.width, height: workingImg.height),
                                 winningAlgorithm: algorithmLabel,
-                                errorMessage: "新文件已写入 \(destURL.lastPathComponent)，但删除原文件失败：\(error.localizedDescription)"
+                                errorMessage: "新文件已独占保存为 \(destURL.lastPathComponent)，原文件已保留（\(unlinkErr)）"
                             )
                         }
                     }
@@ -1294,9 +1305,67 @@ public enum BatchImageEngine {
             }
         }
         if stderrGroup.wait(timeout: .now() + 2.0) == .timedOut {
+            // Never read `errBox.data` concurrently while the background reader may still be writing,
+            // and never accept an encoder output with incomplete diagnostics!
             try? stderrPipe.fileHandleForReading.close()
+            return (false, "")
         }
         let errText = String(data: errBox.data, encoding: .utf8) ?? ""
         return (!Task.isCancelled && process.terminationStatus == 0, errText)
+    }
+
+    /// Overwrites an exact pre-verified inode directly via a pinned `O_RDWR | O_NOFOLLOW` descriptor (`fstat` -> `write` -> `ftruncate`),
+    /// guaranteeing a newly swapped file at the same path can NEVER be clobbered.
+    private static func overwriteVerifiedInodeInPlace(url: URL, expectedId: (dev: Int32, ino: UInt64), data: Data) -> Bool {
+        let fd = open(url.path, O_RDWR | O_NOFOLLOW)
+        guard fd >= 0 else { return false }
+        defer { close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_dev == expectedId.dev,
+              st.st_ino == expectedId.ino else {
+            return false
+        }
+
+        guard lseek(fd, 0, SEEK_SET) == 0 else { return false }
+        let writtenOk: Bool = data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return data.isEmpty }
+            var totalWritten = 0
+            while totalWritten < rawBuf.count {
+                let n = Darwin.write(fd, base.advanced(by: totalWritten), rawBuf.count - totalWritten)
+                if n <= 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                totalWritten += n
+            }
+            return true
+        }
+        guard writtenOk, ftruncate(fd, off_t(data.count)) == 0 else { return false }
+        _ = fsync(fd)
+        return true
+    }
+
+    /// Unlinks `url` relative to its pinned parent directory FD ONLY if `fstatat` still matches `expectedId`.
+    private static func unlinkIfInodeMatches(url: URL, expectedId: (dev: Int32, ino: UInt64)) -> String? {
+        let dirPath = url.deletingLastPathComponent().path
+        let fileName = url.lastPathComponent
+        let dirFD = open(dirPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard dirFD >= 0 else { return "父目录无法校验" }
+        defer { close(dirFD) }
+
+        var st = stat()
+        guard fstatat(dirFD, fileName, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+            return errno == ENOENT ? nil : "原文件无法校验"
+        }
+        guard st.st_dev == expectedId.dev && st.st_ino == expectedId.ino else {
+            return "原文件在处理期间已发生变更"
+        }
+        guard unlinkat(dirFD, fileName, 0) == 0 else {
+            return String(cString: strerror(errno))
+        }
+        return nil
     }
 }

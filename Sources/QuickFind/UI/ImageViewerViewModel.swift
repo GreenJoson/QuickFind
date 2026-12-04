@@ -452,8 +452,12 @@ public final class ImageViewerViewModel: ObservableObject {
                 thumbnails[newURL] = oldThumb
             }
             imageURLs[currentIndex] = newURL
-            loadedImageURL = newURL.standardizedFileURL
-            if let img = displayedImage ?? rawImage {
+            if loadedImageURL == oldURL.standardizedFileURL {
+                loadedImageURL = newURL.standardizedFileURL
+            }
+            if isLoading {
+                loadCurrentImage()
+            } else if let img = displayedImage ?? rawImage {
                 metadata = ImageViewerService.readMetadata(url: newURL, cgImage: img)
             }
             errorMessage = nil
@@ -633,8 +637,12 @@ public final class ImageViewerViewModel: ObservableObject {
                 thumbnails[newURL.standardizedFileURL] = thumb
             }
         }
-        if let cur = currentURL, let img = displayedImage ?? rawImage {
-            loadedImageURL = cur.standardizedFileURL
+        if let loaded = loadedImageURL, let mapped = map[loaded] {
+            loadedImageURL = mapped
+        }
+        if isLoading {
+            loadCurrentImage()
+        } else if let cur = currentURL, let img = displayedImage ?? rawImage {
             metadata = ImageViewerService.readMetadata(url: cur, cgImage: img)
         }
         showStatus("批量重命名完成：已更新 \(pairs.count) 张图片")

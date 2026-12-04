@@ -397,6 +397,12 @@ struct SettingsView: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
+
+                    if let kcErr = settings.keychainSaveError {
+                        Text(kcErr)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
                 }
             } header: {
                 Text("多厂商 AI 翻译（支持国内外开源/低价模型与 OpenAI 兼容接口）")

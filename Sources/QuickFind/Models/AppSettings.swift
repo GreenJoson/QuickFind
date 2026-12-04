@@ -412,8 +412,17 @@ public final class AppSettings: ObservableObject {
     }
 
     @Published public var deepseekApiKey: String {
-        didSet { defaults.set(deepseekApiKey, forKey: Keys.deepseekApiKey) }
+        didSet {
+            // Never write API keys to plaintext UserDefaults; persist strictly in macOS Keychain!
+            if !AIKeychainStore.saveKey(deepseekApiKey, for: "deepseek") {
+                keychainSaveError = "无法将 DeepSeek API Key 写入系统钥匙串，请检查钥匙串权限"
+            } else {
+                defaults.removeObject(forKey: Keys.deepseekApiKey)
+            }
+        }
     }
+
+    @Published public var keychainSaveError: String?
 
     @Published public var deepseekBaseURL: String {
         didSet { defaults.set(deepseekBaseURL, forKey: Keys.deepseekBaseURL) }
@@ -428,12 +437,16 @@ public final class AppSettings: ObservableObject {
             // Store API keys exclusively in macOS Keychain; strip keys before serializing metadata to UserDefaults!
             var sanitized: [AIProviderProfile] = []
             sanitized.reserveCapacity(aiProviders.count)
+            var failedNames: [String] = []
             for p in aiProviders {
-                AIKeychainStore.saveKey(p.apiKey, for: p.id)
+                if !AIKeychainStore.saveKey(p.apiKey, for: p.id) {
+                    failedNames.append(p.name)
+                }
                 var copy = p
                 copy.apiKey = ""
                 sanitized.append(copy)
             }
+            keychainSaveError = failedNames.isEmpty ? nil : "以下厂商的 API Key 写入系统钥匙串失败：\(failedNames.joined(separator: "、"))"
             if let data = try? JSONEncoder().encode(sanitized) {
                 defaults.set(data, forKey: Keys.aiProvidersJSON)
             }
@@ -623,20 +636,21 @@ public final class AppSettings: ObservableObject {
         }
 
         let initEnableDeepSeek = defaults.object(forKey: Keys.enableDeepSeek) as? Bool ?? true
-        let initDeepSeekKey = defaults.string(forKey: Keys.deepseekApiKey) ?? ""
+        let initLegacyDeepSeekKey = defaults.string(forKey: Keys.deepseekApiKey) ?? ""
         let initDeepSeekBaseURL = defaults.string(forKey: Keys.deepseekBaseURL) ?? "https://api.deepseek.com"
         let initDeepSeekModel = defaults.string(forKey: Keys.deepseekModel) ?? "deepseek-chat"
-        self.enableDeepSeek = initEnableDeepSeek
-        self.deepseekApiKey = initDeepSeekKey
-        self.deepseekBaseURL = initDeepSeekBaseURL
-        self.deepseekModel = initDeepSeekModel
-        self.aiProviders = Self.loadOrMigrateAIProviders(
+        let loadedProviders = Self.loadOrMigrateAIProviders(
             defaults: defaults,
             legacyEnableDeepSeek: initEnableDeepSeek,
-            legacyKey: initDeepSeekKey,
+            legacyKey: initLegacyDeepSeekKey,
             legacyBaseURL: initDeepSeekBaseURL,
             legacyModel: initDeepSeekModel
         )
+        self.enableDeepSeek = initEnableDeepSeek
+        self.deepseekApiKey = loadedProviders.first(where: { $0.id == "deepseek" })?.apiKey ?? initLegacyDeepSeekKey
+        self.deepseekBaseURL = initDeepSeekBaseURL
+        self.deepseekModel = initDeepSeekModel
+        self.aiProviders = loadedProviders
         self.enableGoogle = defaults.object(forKey: Keys.enableGoogle) as? Bool ?? true
         self.enableYoudao = defaults.object(forKey: Keys.enableYoudao) as? Bool ?? true
         self.enableMyMemory = defaults.object(forKey: Keys.enableMyMemory) as? Bool ?? true
@@ -685,57 +699,66 @@ public final class AppSettings: ObservableObject {
         legacyModel: String
     ) -> [AIProviderProfile] {
         let defaultsList = AIProviderProfile.defaultProfiles()
-        var merged: [AIProviderProfile]
-        var migratedAnyPlaintext = false
+        var merged: [AIProviderProfile] = []
+        var jsonToResave: [AIProviderProfile] = []
+        var anyJsonChanged = false
 
         if let raw = defaults.data(forKey: Keys.aiProvidersJSON),
            let saved = try? JSONDecoder().decode([AIProviderProfile].self, from: raw),
            !saved.isEmpty {
             let savedById = Dictionary(uniqueKeysWithValues: saved.map { ($0.id, $0) })
-            merged = defaultsList.map { preset in
+            for preset in defaultsList {
                 var item = savedById[preset.id] ?? preset
-                // Migrate any legacy plaintext key out of UserDefaults JSON into Keychain
-                if !item.apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                    if AIKeychainStore.saveKey(item.apiKey, for: item.id) {
-                        migratedAnyPlaintext = true
+                var persistCopy = item
+                let plain = item.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !plain.isEmpty {
+                    // Scrub THIS provider's plaintext key ONLY if Keychain save succeeded for THIS provider!
+                    if AIKeychainStore.saveKey(plain, for: item.id) {
+                        persistCopy.apiKey = ""
+                        anyJsonChanged = true
                     }
                 } else if let kcKey = AIKeychainStore.loadKey(for: item.id) {
                     item.apiKey = kcKey
+                    persistCopy.apiKey = ""
                 }
-                return item
+                merged.append(item)
+                jsonToResave.append(persistCopy)
             }
         } else {
-            merged = defaultsList.map { profile in
+            for profile in defaultsList {
                 var item = profile
+                var persistCopy = profile
                 if item.id == "deepseek" {
                     item.enabled = legacyEnableDeepSeek
-                    if !legacyBaseURL.isEmpty { item.baseURL = legacyBaseURL }
-                    if !legacyModel.isEmpty { item.model = legacyModel }
-                    if !legacyKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        item.apiKey = legacyKey
-                        if AIKeychainStore.saveKey(legacyKey, for: "deepseek") {
-                            migratedAnyPlaintext = true
+                    persistCopy.enabled = legacyEnableDeepSeek
+                    if !legacyBaseURL.isEmpty {
+                        item.baseURL = legacyBaseURL
+                        persistCopy.baseURL = legacyBaseURL
+                    }
+                    if !legacyModel.isEmpty {
+                        item.model = legacyModel
+                        persistCopy.model = legacyModel
+                    }
+                    let trimmedLegacy = legacyKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmedLegacy.isEmpty {
+                        item.apiKey = trimmedLegacy
+                        if AIKeychainStore.saveKey(trimmedLegacy, for: "deepseek") {
+                            defaults.removeObject(forKey: Keys.deepseekApiKey)
+                            persistCopy.apiKey = ""
+                            anyJsonChanged = true
                         }
                     }
                 }
                 if item.apiKey.isEmpty, let kcKey = AIKeychainStore.loadKey(for: item.id) {
                     item.apiKey = kcKey
                 }
-                return item
+                merged.append(item)
+                jsonToResave.append(persistCopy)
             }
         }
 
-        // Scrub legacy plaintext keys from UserDefaults once safely persisted in Keychain!
-        if migratedAnyPlaintext {
-            defaults.removeObject(forKey: Keys.deepseekApiKey)
-            let scrubbed = merged.map { p -> AIProviderProfile in
-                var copy = p
-                copy.apiKey = ""
-                return copy
-            }
-            if let data = try? JSONEncoder().encode(scrubbed) {
-                defaults.set(data, forKey: Keys.aiProvidersJSON)
-            }
+        if anyJsonChanged, let data = try? JSONEncoder().encode(jsonToResave) {
+            defaults.set(data, forKey: Keys.aiProvidersJSON)
         }
         return merged
     }

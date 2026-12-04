@@ -41,6 +41,9 @@ public final class FileIndex: @unchecked Sendable {
     private var entries: [FileEntry] = []
     private var pathToIndex: [String: Int] = [:]
     private var deletedTombstones: Set<String> = []
+    /// Prefixes (`dir/`) invalidated during an active full scan; never cleared early even if a dir is recreated with the same name,
+    /// so stale scan snapshots from before the deletion can NEVER resurrect old pre-deletion descendants!
+    private var deletedDirPrefixesDuringScan: Set<String> = []
     private var liveAdditionsDuringScan: [String: FileEntry] = [:]
     private var currentConfig: IndexConfig
 
@@ -227,6 +230,7 @@ public final class FileIndex: @unchecked Sendable {
         isReplayingHistory = false
         scanWorkersActive = true
         deletedTombstones.removeAll()
+        deletedDirPrefixesDuringScan.removeAll()
         liveAdditionsDuringScan.removeAll()
         isIndexing = true
         lock.unlock()
@@ -286,20 +290,21 @@ public final class FileIndex: @unchecked Sendable {
                     return
                 }
                 let tombstones = self.deletedTombstones
+                let dirPrefixes = self.deletedDirPrefixesDuringScan
                 let liveAdds = self.liveAdditionsDuringScan
                 var mergedSnapshot: [FileEntry]
-                if tombstones.isEmpty {
+                if tombstones.isEmpty && dirPrefixes.isEmpty {
                     mergedSnapshot = snapshot
                 } else {
-                    let prefixes = tombstones.map { $0 + "/" }
+                    let allPrefixes = Array(dirPrefixes) + tombstones.map { $0 + "/" }
                     mergedSnapshot = snapshot.filter { item in
                         if tombstones.contains(item.path) { return false }
-                        for p in prefixes where item.path.hasPrefix(p) { return false }
+                        for p in allPrefixes where item.path.hasPrefix(p) { return false }
                         return true
                     }
                 }
                 if !liveAdds.isEmpty {
-                    // Merge live FSEvents additions AND updates (replacing stale scan entries by path!)
+                    // Merge live FSEvents additions AND updates (post-deletion recreations are cleanly layered on top!)
                     var indexByPath: [String: Int] = Dictionary(minimumCapacity: mergedSnapshot.count)
                     for (idx, item) in mergedSnapshot.enumerated() {
                         indexByPath[item.path] = idx
@@ -331,6 +336,7 @@ public final class FileIndex: @unchecked Sendable {
                     // ONLY clear live deltas & commit checkpoint once ALL scan workers (including slow TCC dirs) finish!
                     self.liveAdditionsDuringScan.removeAll()
                     self.deletedTombstones.removeAll()
+                    self.deletedDirPrefixesDuringScan.removeAll()
                     self.scanWorkersActive = false
                     if self.watcherActive {
                         self.lastEventId = max(self.lastEventId, preScanEventId)
@@ -792,10 +798,16 @@ public final class FileIndex: @unchecked Sendable {
         if !removalSet.isEmpty {
             hadMutations = true
             for r in removalSet {
+                let prefix = r + "/"
                 liveAdditionsDuringScan.removeValue(forKey: r)
+                // Also prune all descendant live additions under a deleted directory so they never leak back!
+                let staleDescendantKeys = liveAdditionsDuringScan.keys.filter { $0.hasPrefix(prefix) }
+                for k in staleDescendantKeys {
+                    liveAdditionsDuringScan.removeValue(forKey: k)
+                }
                 if scanWorkersActive {
-                    // Record external deletion as tombstone so late scan snapshots NEVER resurrect deleted files!
                     deletedTombstones.insert(r)
+                    deletedDirPrefixesDuringScan.insert(prefix)
                 }
             }
             entries.removeAll { item in
