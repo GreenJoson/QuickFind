@@ -627,7 +627,16 @@ public final class FileIndex: @unchecked Sendable {
         guard !paths.isEmpty else { return }
         lock.lock()
         for p in paths {
+            let prefix = p + "/"
             deletedTombstones.insert(p)
+            liveAdditionsDuringScan.removeValue(forKey: p)
+            let staleDescendants = liveAdditionsDuringScan.keys.filter { $0.hasPrefix(prefix) }
+            for k in staleDescendants {
+                liveAdditionsDuringScan.removeValue(forKey: k)
+            }
+            if scanWorkersActive {
+                deletedDirPrefixesDuringScan.insert(prefix)
+            }
         }
         lock.unlock()
         pruneMissingPaths(paths)

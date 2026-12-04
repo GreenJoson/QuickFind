@@ -434,16 +434,18 @@ public final class AppSettings: ObservableObject {
 
     @Published public var aiProviders: [AIProviderProfile] {
         didSet {
-            // Store API keys exclusively in macOS Keychain; strip keys before serializing metadata to UserDefaults!
+            // Store API keys exclusively in macOS Keychain; strip keys ONLY when Keychain persistence succeeds
+            // so a transient Keychain failure never drops a user's key silently!
             var sanitized: [AIProviderProfile] = []
             sanitized.reserveCapacity(aiProviders.count)
             var failedNames: [String] = []
             for p in aiProviders {
-                if !AIKeychainStore.saveKey(p.apiKey, for: p.id) {
+                var copy = p
+                if AIKeychainStore.saveKey(p.apiKey, for: p.id) {
+                    copy.apiKey = ""
+                } else {
                     failedNames.append(p.name)
                 }
-                var copy = p
-                copy.apiKey = ""
                 sanitized.append(copy)
             }
             keychainSaveError = failedNames.isEmpty ? nil : "以下厂商的 API Key 写入系统钥匙串失败：\(failedNames.joined(separator: "、"))"
@@ -637,20 +639,23 @@ public final class AppSettings: ObservableObject {
 
         let initEnableDeepSeek = defaults.object(forKey: Keys.enableDeepSeek) as? Bool ?? true
         let initLegacyDeepSeekKey = defaults.string(forKey: Keys.deepseekApiKey) ?? ""
+        let hasExplicitLegacyBaseURL = defaults.object(forKey: Keys.deepseekBaseURL) != nil
         let initDeepSeekBaseURL = defaults.string(forKey: Keys.deepseekBaseURL) ?? "https://api.deepseek.com"
         let initDeepSeekModel = defaults.string(forKey: Keys.deepseekModel) ?? "deepseek-chat"
-        let loadedProviders = Self.loadOrMigrateAIProviders(
+        let migrationResult = Self.loadOrMigrateAIProviders(
             defaults: defaults,
             legacyEnableDeepSeek: initEnableDeepSeek,
             legacyKey: initLegacyDeepSeekKey,
+            hasExplicitLegacyBaseURL: hasExplicitLegacyBaseURL,
             legacyBaseURL: initDeepSeekBaseURL,
             legacyModel: initDeepSeekModel
         )
         self.enableDeepSeek = initEnableDeepSeek
-        self.deepseekApiKey = loadedProviders.first(where: { $0.id == "deepseek" })?.apiKey ?? initLegacyDeepSeekKey
+        self.deepseekApiKey = migrationResult.providers.first(where: { $0.id == "deepseek" })?.apiKey ?? initLegacyDeepSeekKey
+        self.keychainSaveError = migrationResult.error
         self.deepseekBaseURL = initDeepSeekBaseURL
         self.deepseekModel = initDeepSeekModel
-        self.aiProviders = loadedProviders
+        self.aiProviders = migrationResult.providers
         self.enableGoogle = defaults.object(forKey: Keys.enableGoogle) as? Bool ?? true
         self.enableYoudao = defaults.object(forKey: Keys.enableYoudao) as? Bool ?? true
         self.enableMyMemory = defaults.object(forKey: Keys.enableMyMemory) as? Bool ?? true
@@ -695,13 +700,15 @@ public final class AppSettings: ObservableObject {
         defaults: UserDefaults,
         legacyEnableDeepSeek: Bool,
         legacyKey: String,
+        hasExplicitLegacyBaseURL: Bool,
         legacyBaseURL: String,
         legacyModel: String
-    ) -> [AIProviderProfile] {
+    ) -> (providers: [AIProviderProfile], error: String?) {
         let defaultsList = AIProviderProfile.defaultProfiles()
         var merged: [AIProviderProfile] = []
         var jsonToResave: [AIProviderProfile] = []
         var anyJsonChanged = false
+        var failedNames: [String] = []
 
         if let raw = defaults.data(forKey: Keys.aiProvidersJSON),
            let saved = try? JSONDecoder().decode([AIProviderProfile].self, from: raw),
@@ -716,6 +723,8 @@ public final class AppSettings: ObservableObject {
                     if AIKeychainStore.saveKey(plain, for: item.id) {
                         persistCopy.apiKey = ""
                         anyJsonChanged = true
+                    } else {
+                        failedNames.append(item.name)
                     }
                 } else if let kcKey = AIKeychainStore.loadKey(for: item.id) {
                     item.apiKey = kcKey
@@ -731,7 +740,8 @@ public final class AppSettings: ObservableObject {
                 if item.id == "deepseek" {
                     item.enabled = legacyEnableDeepSeek
                     persistCopy.enabled = legacyEnableDeepSeek
-                    if !legacyBaseURL.isEmpty {
+                    // Preserve explicit empty legacy Base URL so request-time empty-URL validation still catches it!
+                    if hasExplicitLegacyBaseURL {
                         item.baseURL = legacyBaseURL
                         persistCopy.baseURL = legacyBaseURL
                     }
@@ -746,6 +756,9 @@ public final class AppSettings: ObservableObject {
                             defaults.removeObject(forKey: Keys.deepseekApiKey)
                             persistCopy.apiKey = ""
                             anyJsonChanged = true
+                        } else {
+                            persistCopy.apiKey = trimmedLegacy
+                            failedNames.append(item.name)
                         }
                     }
                 }
@@ -760,7 +773,8 @@ public final class AppSettings: ObservableObject {
         if anyJsonChanged, let data = try? JSONEncoder().encode(jsonToResave) {
             defaults.set(data, forKey: Keys.aiProvidersJSON)
         }
-        return merged
+        let errMsg = failedNames.isEmpty ? nil : "启动迁移以下厂商 API Key 到系统钥匙串失败：\(failedNames.joined(separator: "、"))"
+        return (merged, errMsg)
     }
 
     public func snapshotTranslationConfig() -> TranslationConfig {

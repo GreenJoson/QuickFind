@@ -921,20 +921,36 @@ public enum BatchImageEngine {
                 if Task.isCancelled { throw CancellationError() }
 
                 if sameUnderlyingFile, let origId = initialSourceId {
-                    // Bind in-place overwrite directly to the verified inode FD (O_RDWR | O_NOFOLLOW + fstat check)
-                    // so a swapped/replaced file at that path can NEVER be overwritten!
-                    if overwriteVerifiedInodeInPlace(url: desiredDest, expectedId: origId, data: best.data) {
-                        destURL = desiredDest
+                    // Atomically write to an exclusive sibling staging file FIRST so partial writes or disk-full
+                    // can NEVER corrupt the original file; only swap in via APFS atomic replaceItemAt if inode still matches!
+                    var stageKeys: Set<String> = []
+                    let stagedURL = try writeExclusiveNewFile(
+                        data: best.data,
+                        in: destDir,
+                        baseName: ".qf_stage_\(UUID().uuidString)",
+                        ext: best.fileExtension,
+                        usedKeys: &stageKeys
+                    )
+                    if let curId = fileIdentity(desiredDest), curId.dev == origId.dev && curId.ino == origId.ino {
+                        do {
+                            _ = try FileManager.default.replaceItemAt(desiredDest, withItemAt: stagedURL, backupItemName: nil, options: [])
+                            destURL = desiredDest
+                        } catch {
+                            try? FileManager.default.removeItem(at: stagedURL)
+                            throw error
+                        }
                     } else {
-                        // Source inode changed or not writable in-place: commit exclusively as a separate file & preserve whatever is there!
+                        // Source changed concurrently: promote staged output to an exclusive separate file and leave the new occupant untouched!
                         var localUsed: Set<String> = []
-                        destURL = try writeExclusiveNewFile(
+                        let safeAlt = try writeExclusiveNewFile(
                             data: best.data,
                             in: destDir,
                             baseName: baseName,
                             ext: best.fileExtension,
                             usedKeys: &localUsed
                         )
+                        try? FileManager.default.removeItem(at: stagedURL)
+                        destURL = safeAlt
                     }
                 } else {
                     // Different extension: commit exclusively (O_CREAT | O_EXCL) so an unrelated existing file is NEVER clobbered!
@@ -947,10 +963,9 @@ public enum BatchImageEngine {
                         usedKeys: &localUsed
                     )
 
-                    // Only unlink original via FD-pinned directory check if its inode STILL matches pre-processed source
-                    // and differs from destURL; otherwise preserve both safely!
+                    // Move original to Trash (recoverable!) only if its inode STILL matches pre-processed source and differs from destURL
                     if let origId = initialSourceId, !isSameFileOnDisk(destURL, url) {
-                        if let unlinkErr = unlinkIfInodeMatches(url: url, expectedId: origId) {
+                        if let trashErr = trashIfInodeMatches(url: url, expectedId: origId) {
                             return BatchItemProcessReport(
                                 sourceURL: url,
                                 outputURL: destURL,
@@ -959,7 +974,7 @@ public enum BatchImageEngine {
                                 originalSize: origSize,
                                 outputSize: CGSize(width: workingImg.width, height: workingImg.height),
                                 winningAlgorithm: algorithmLabel,
-                                errorMessage: "新文件已独占保存为 \(destURL.lastPathComponent)，原文件已保留（\(unlinkErr)）"
+                                errorMessage: "新文件已独占保存为 \(destURL.lastPathComponent)，原文件已保留（\(trashErr)）"
                             )
                         }
                     }
@@ -1314,42 +1329,8 @@ public enum BatchImageEngine {
         return (!Task.isCancelled && process.terminationStatus == 0, errText)
     }
 
-    /// Overwrites an exact pre-verified inode directly via a pinned `O_RDWR | O_NOFOLLOW` descriptor (`fstat` -> `write` -> `ftruncate`),
-    /// guaranteeing a newly swapped file at the same path can NEVER be clobbered.
-    private static func overwriteVerifiedInodeInPlace(url: URL, expectedId: (dev: Int32, ino: UInt64), data: Data) -> Bool {
-        let fd = open(url.path, O_RDWR | O_NOFOLLOW)
-        guard fd >= 0 else { return false }
-        defer { close(fd) }
-
-        var st = stat()
-        guard fstat(fd, &st) == 0,
-              (st.st_mode & S_IFMT) == S_IFREG,
-              st.st_dev == expectedId.dev,
-              st.st_ino == expectedId.ino else {
-            return false
-        }
-
-        guard lseek(fd, 0, SEEK_SET) == 0 else { return false }
-        let writtenOk: Bool = data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return data.isEmpty }
-            var totalWritten = 0
-            while totalWritten < rawBuf.count {
-                let n = Darwin.write(fd, base.advanced(by: totalWritten), rawBuf.count - totalWritten)
-                if n <= 0 {
-                    if errno == EINTR { continue }
-                    return false
-                }
-                totalWritten += n
-            }
-            return true
-        }
-        guard writtenOk, ftruncate(fd, off_t(data.count)) == 0 else { return false }
-        _ = fsync(fd)
-        return true
-    }
-
-    /// Unlinks `url` relative to its pinned parent directory FD ONLY if `fstatat` still matches `expectedId`.
-    private static func unlinkIfInodeMatches(url: URL, expectedId: (dev: Int32, ino: UInt64)) -> String? {
+    /// Moves `url` to macOS Trash (recoverable!) only if `fstatat` on its pinned parent directory FD still matches `expectedId`.
+    private static func trashIfInodeMatches(url: URL, expectedId: (dev: Int32, ino: UInt64)) -> String? {
         let dirPath = url.deletingLastPathComponent().path
         let fileName = url.lastPathComponent
         let dirFD = open(dirPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
@@ -1363,9 +1344,11 @@ public enum BatchImageEngine {
         guard st.st_dev == expectedId.dev && st.st_ino == expectedId.ino else {
             return "原文件在处理期间已发生变更"
         }
-        guard unlinkat(dirFD, fileName, 0) == 0 else {
-            return String(cString: strerror(errno))
+        do {
+            try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+            return nil
+        } catch {
+            return error.localizedDescription
         }
-        return nil
     }
 }

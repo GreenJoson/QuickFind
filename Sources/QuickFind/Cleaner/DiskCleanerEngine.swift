@@ -987,7 +987,7 @@ public final class DiskCleanerEngine: @unchecked Sendable {
             }
 
             if mode == "permanent" {
-                guard removeRelativeEntry(parentFD: appsFD, name: appName) else { return 15 }
+                guard removeVerifiedRelativeEntry(parentFD: appsFD, name: appName, expectedId: expectedId) else { return 15 }
             } else if mode == "trash" {
                 let stageName = "QuickFind_Trashed_\(UUID().uuidString)"
                 // 1. Create exclusive root-owned staging dir via pinned trashFD (cannot follow symlink or collide)
@@ -1004,17 +1004,77 @@ public final class DiskCleanerEngine: @unchecked Sendable {
                     _ = unlinkat(trashFD, stageName, AT_REMOVEDIR)
                     return 17
                 }
-                // 3. ONLY AFTER move succeeds, hand staging directory ownership to user via pinned FD!
-                _ = fchown(stageFD, uidVal, gidVal)
+                // 3. Verify the moved item's inode matches pre-authorized expectedId; if a swapped entry was moved, restore it immediately!
                 var verifySt = stat()
-                let present = fstatat(stageFD, appName, &verifySt, AT_SYMLINK_NOFOLLOW) == 0
+                let idMatches = (fstatat(stageFD, appName, &verifySt, AT_SYMLINK_NOFOLLOW) == 0)
+                    && ("\(verifySt.st_dev):\(verifySt.st_ino)" == expectedId)
+                if !idMatches {
+                    _ = renameatx_np(stageFD, appName, appsFD, appName, UInt32(RENAME_EXCL))
+                    close(stageFD)
+                    _ = unlinkat(trashFD, stageName, AT_REMOVEDIR)
+                    return 14
+                }
+                // 4. ONLY AFTER move & inode verification succeed, transfer staging directory ownership via pinned FD and check return value!
+                guard fchown(stageFD, uidVal, gidVal) == 0 else {
+                    close(stageFD)
+                    return 19
+                }
                 close(stageFD)
-                guard present else { return 18 }
             } else {
                 return 2
             }
         }
         return 0
+    }
+
+    private static func removeVerifiedRelativeEntry(parentFD: Int32, name: String, expectedId: String) -> Bool {
+        var st = stat()
+        guard fstatat(parentFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
+              "\(st.st_dev):\(st.st_ino)" == expectedId else {
+            return false
+        }
+        if (st.st_mode & S_IFMT) == S_IFDIR {
+            let childFD = openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard childFD >= 0 else { return false }
+            var childSt = stat()
+            guard fstat(childFD, &childSt) == 0,
+                  "\(childSt.st_dev):\(childSt.st_ino)" == expectedId else {
+                close(childFD)
+                return false
+            }
+            guard let subDir = fdopendir(childFD) else {
+                close(childFD)
+                return false
+            }
+            let subFD = dirfd(subDir)
+            var allOk = true
+            while true {
+                errno = 0
+                guard let ent = readdir(subDir) else {
+                    if errno != 0 { allOk = false }
+                    break
+                }
+                let childName = withUnsafePointer(to: &ent.pointee.d_name) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: Int(ent.pointee.d_namlen) + 1) {
+                        String(cString: $0)
+                    }
+                }
+                if childName == "." || childName == ".." { continue }
+                if !removeRelativeEntry(parentFD: subFD, name: childName) {
+                    allOk = false
+                }
+            }
+            closedir(subDir)
+            guard allOk else { return false }
+            var postSt = stat()
+            guard fstatat(parentFD, name, &postSt, AT_SYMLINK_NOFOLLOW) == 0,
+                  "\(postSt.st_dev):\(postSt.st_ino)" == expectedId else {
+                return false
+            }
+            return unlinkat(parentFD, name, AT_REMOVEDIR) == 0
+        } else {
+            return unlinkat(parentFD, name, 0) == 0
+        }
     }
 
     private func isSymlinkAtPath(_ path: String) -> Bool {
