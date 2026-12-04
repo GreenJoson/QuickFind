@@ -156,6 +156,12 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let chars = event.charactersIgnoringModifiers?.lowercased()
 
+        // ⌘ + W closes window by hiding it to the top menu bar (keeps app running in status bar)
+        if flags == .command && chars == "w" {
+            dismissPanel(restorePreviousApp: true)
+            return true
+        }
+
         // ⌘ + \ toggles collapsible sidebar
         if flags == .command && chars == "\\" {
             onToggleSidebar?()
@@ -181,6 +187,11 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
         }
 
         return super.performKeyEquivalent(with: event)
+    }
+
+    override func performClose(_ sender: Any?) {
+        // Intercept standard macOS window close so clicking close / ⌘W always minimizes to menu bar instead of terminating
+        dismissPanel(restorePreviousApp: true)
     }
 
     func toggleQuickLook(for url: URL) {
