@@ -58,8 +58,207 @@ public enum TranslationEngineKind: String, CaseIterable, Identifiable, Sendable 
     }
 }
 
+public struct AIProviderPreset: Identifiable, Hashable, Codable, Sendable {
+    public let id: String
+    public let name: String
+    public let shortName: String
+    public let tagline: String
+    public let defaultBaseURL: String
+    public let defaultModel: String
+    public let recommendedModels: [String]
+    public let requiresApiKey: Bool
+    public let badgeColorName: String
+
+    public static let all: [AIProviderPreset] = [
+        AIProviderPreset(
+            id: "groq",
+            name: "Groq（超快/免费低价）",
+            shortName: "Groq",
+            tagline: "LPU 极速推理，GPT OSS 20B/120B、Qwen3 等免费/极低价",
+            defaultBaseURL: "https://api.groq.com/openai/v1",
+            defaultModel: "openai/gpt-oss-20b",
+            recommendedModels: ["openai/gpt-oss-20b", "openai/gpt-oss-120b", "qwen/qwen3-32b", "llama-3.3-70b-versatile"],
+            requiresApiKey: true,
+            badgeColorName: "orange"
+        ),
+        AIProviderPreset(
+            id: "deepseek",
+            name: "DeepSeek（深度求索）",
+            shortName: "DeepSeek",
+            tagline: "国产高性价比旗舰，中英互译极自然",
+            defaultBaseURL: "https://api.deepseek.com",
+            defaultModel: "deepseek-chat",
+            recommendedModels: ["deepseek-chat", "deepseek-reasoner"],
+            requiresApiKey: true,
+            badgeColorName: "indigo"
+        ),
+        AIProviderPreset(
+            id: "siliconflow",
+            name: "硅基流动 SiliconFlow",
+            shortName: "硅基流动",
+            tagline: "国内直连开源模型聚合，Qwen / DeepSeek / GLM 免费与低价模型",
+            defaultBaseURL: "https://api.siliconflow.cn/v1",
+            defaultModel: "Qwen/Qwen2.5-7B-Instruct",
+            recommendedModels: ["Qwen/Qwen2.5-7B-Instruct", "deepseek-ai/DeepSeek-V3", "THUDM/glm-4-9b-chat"],
+            requiresApiKey: true,
+            badgeColorName: "purple"
+        ),
+        AIProviderPreset(
+            id: "qwen",
+            name: "通义千问 DashScope（阿里云）",
+            shortName: "通义千问",
+            tagline: "阿里云百炼官方 OpenAI 兼容接口，支持专用翻译模型 qwen-mt-turbo",
+            defaultBaseURL: "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            defaultModel: "qwen-turbo",
+            recommendedModels: ["qwen-turbo", "qwen-mt-turbo", "qwen-plus"],
+            requiresApiKey: true,
+            badgeColorName: "blue"
+        ),
+        AIProviderPreset(
+            id: "zhipu",
+            name: "智谱清言 GLM（BigModel）",
+            shortName: "智谱 GLM",
+            tagline: "glm-4-flash 免费高速，国内直连稳定",
+            defaultBaseURL: "https://open.bigmodel.cn/api/paas/v4",
+            defaultModel: "glm-4-flash",
+            recommendedModels: ["glm-4-flash", "glm-4.5-flash", "glm-4-air"],
+            requiresApiKey: true,
+            badgeColorName: "teal"
+        ),
+        AIProviderPreset(
+            id: "moonshot",
+            name: "Kimi 月之暗面 (Moonshot)",
+            shortName: "Kimi",
+            tagline: "长文本语境翻译自然流畅",
+            defaultBaseURL: "https://api.moonshot.cn/v1",
+            defaultModel: "moonshot-v1-8k",
+            recommendedModels: ["moonshot-v1-8k", "kimi-k2-0711-preview"],
+            requiresApiKey: true,
+            badgeColorName: "indigo"
+        ),
+        AIProviderPreset(
+            id: "volcengine",
+            name: "豆包 火山方舟（字节跳动）",
+            shortName: "豆包方舟",
+            tagline: "国内超低延迟与超低价模型接口",
+            defaultBaseURL: "https://ark.cn-beijing.volces.com/api/v3",
+            defaultModel: "doubao-1-5-lite-32k-250115",
+            recommendedModels: ["doubao-1-5-lite-32k-250115", "doubao-1-5-pro-32k-250115"],
+            requiresApiKey: true,
+            badgeColorName: "blue"
+        ),
+        AIProviderPreset(
+            id: "openrouter",
+            name: "OpenRouter（海外多模型聚合）",
+            shortName: "OpenRouter",
+            tagline: "一个 Key 调全球百款免费/低价开源与闭源模型",
+            defaultBaseURL: "https://openrouter.ai/api/v1",
+            defaultModel: "google/gemini-2.5-flash",
+            recommendedModels: ["google/gemini-2.5-flash", "deepseek/deepseek-chat-v3-0324:free", "openai/gpt-4o-mini"],
+            requiresApiKey: true,
+            badgeColorName: "purple"
+        ),
+        AIProviderPreset(
+            id: "openai",
+            name: "OpenAI",
+            shortName: "OpenAI",
+            tagline: "官方 GPT-4o-mini / GPT-4.1-nano 等低价高速模型",
+            defaultBaseURL: "https://api.openai.com/v1",
+            defaultModel: "gpt-4o-mini",
+            recommendedModels: ["gpt-4o-mini", "gpt-4.1-mini", "gpt-4.1-nano"],
+            requiresApiKey: true,
+            badgeColorName: "teal"
+        ),
+        AIProviderPreset(
+            id: "gemini",
+            name: "Google Gemini（OpenAI 兼容）",
+            shortName: "Gemini",
+            tagline: "Gemini 2.5 Flash Lite 免费额度高、多语种优秀",
+            defaultBaseURL: "https://generativelanguage.googleapis.com/v1beta/openai",
+            defaultModel: "gemini-2.5-flash-lite",
+            recommendedModels: ["gemini-2.5-flash-lite", "gemini-2.5-flash"],
+            requiresApiKey: true,
+            badgeColorName: "blue"
+        ),
+        AIProviderPreset(
+            id: "ollama",
+            name: "Ollama（本地完全离线开源模型）",
+            shortName: "Ollama 本地",
+            tagline: "免 API Key，调用本机运行的 Qwen / Llama / Gemma 离线翻译",
+            defaultBaseURL: "http://127.0.0.1:11434/v1",
+            defaultModel: "qwen2.5:7b",
+            recommendedModels: ["qwen2.5:7b", "qwen3:8b", "llama3.2", "gemma3:4b"],
+            requiresApiKey: false,
+            badgeColorName: "orange"
+        ),
+        AIProviderPreset(
+            id: "custom",
+            name: "自定义 OpenAI 兼容接口",
+            shortName: "自定义 AI",
+            tagline: "任意 OneAPI / NewAPI / 自建中转站与私有模型",
+            defaultBaseURL: "https://api.openai.com/v1",
+            defaultModel: "gpt-4o-mini",
+            recommendedModels: ["gpt-4o-mini", "deepseek-chat", "qwen-turbo"],
+            requiresApiKey: true,
+            badgeColorName: "indigo"
+        )
+    ]
+
+    public static func preset(for id: String) -> AIProviderPreset? {
+        all.first { $0.id == id }
+    }
+}
+
+public struct AIProviderProfile: Identifiable, Hashable, Codable, Sendable {
+    public let id: String
+    public var name: String
+    public var enabled: Bool
+    public var apiKey: String
+    public var baseURL: String
+    public var model: String
+    public var requiresApiKey: Bool
+
+    public init(
+        id: String,
+        name: String,
+        enabled: Bool = false,
+        apiKey: String = "",
+        baseURL: String,
+        model: String,
+        requiresApiKey: Bool = true
+    ) {
+        self.id = id
+        self.name = name
+        self.enabled = enabled
+        self.apiKey = apiKey
+        self.baseURL = baseURL
+        self.model = model
+        self.requiresApiKey = requiresApiKey
+    }
+
+    public var isConfigured: Bool {
+        !requiresApiKey || !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public static func defaultProfiles() -> [AIProviderProfile] {
+        AIProviderPreset.all.map { preset in
+            AIProviderProfile(
+                id: preset.id,
+                name: preset.shortName,
+                enabled: preset.id == "deepseek",
+                apiKey: "",
+                baseURL: preset.defaultBaseURL,
+                model: preset.defaultModel,
+                requiresApiKey: preset.requiresApiKey
+            )
+        }
+    }
+}
+
 public struct TranslationResult: Identifiable, Sendable {
+    public let uniqueId: String
     public let engine: TranslationEngineKind
+    public let providerTitle: String?
     public let text: String
     public let detail: String?
     public let detectedSourceLang: String?
@@ -68,10 +267,13 @@ public struct TranslationResult: Identifiable, Sendable {
     public let error: String?
     public let needsApiKey: Bool
 
-    public var id: String { engine.rawValue }
+    public var id: String { uniqueId }
+    public var displayTitle: String { providerTitle ?? engine.rawValue }
 
     public init(
         engine: TranslationEngineKind,
+        providerTitle: String? = nil,
+        uniqueId: String? = nil,
         text: String,
         detail: String? = nil,
         detectedSourceLang: String? = nil,
@@ -81,6 +283,8 @@ public struct TranslationResult: Identifiable, Sendable {
         needsApiKey: Bool = false
     ) {
         self.engine = engine
+        self.providerTitle = providerTitle
+        self.uniqueId = uniqueId ?? providerTitle ?? engine.rawValue
         self.text = text
         self.detail = detail
         self.detectedSourceLang = detectedSourceLang
@@ -96,6 +300,7 @@ public struct TranslationConfig: Sendable {
     public let deepseekApiKey: String
     public let deepseekBaseURL: String
     public let deepseekModel: String
+    public let aiProviders: [AIProviderProfile]
     public let enableGoogle: Bool
     public let enableYoudao: Bool
     public let enableMyMemory: Bool
@@ -106,6 +311,7 @@ public struct TranslationConfig: Sendable {
         deepseekApiKey: String,
         deepseekBaseURL: String,
         deepseekModel: String,
+        aiProviders: [AIProviderProfile] = [],
         enableGoogle: Bool,
         enableYoudao: Bool,
         enableMyMemory: Bool,
@@ -115,6 +321,7 @@ public struct TranslationConfig: Sendable {
         self.deepseekApiKey = deepseekApiKey
         self.deepseekBaseURL = deepseekBaseURL
         self.deepseekModel = deepseekModel
+        self.aiProviders = aiProviders
         self.enableGoogle = enableGoogle
         self.enableYoudao = enableYoudao
         self.enableMyMemory = enableMyMemory
@@ -185,14 +392,33 @@ public final class TranslationService: @unchecked Sendable {
         let isSingleShortTerm = !cleanText.contains("\n") && cleanText.split(separator: " ").count <= 3 && cleanText.count <= 40
 
         await withTaskGroup(of: Void.self) { group in
-            if config.enableDeepSeek {
+            let enabledProviders = config.aiProviders.filter(\.enabled)
+            if !enabledProviders.isEmpty {
+                for provider in enabledProviders {
+                    group.addTask {
+                        let result = await self.translateWithOpenAICompatible(
+                            text: cleanText,
+                            target: resolved.target,
+                            provider: provider
+                        )
+                        onResult(result)
+                    }
+                }
+            } else if config.aiProviders.isEmpty && config.enableDeepSeek {
+                let legacy = AIProviderProfile(
+                    id: "deepseek",
+                    name: "DeepSeek AI",
+                    enabled: true,
+                    apiKey: config.deepseekApiKey,
+                    baseURL: config.deepseekBaseURL,
+                    model: config.deepseekModel,
+                    requiresApiKey: true
+                )
                 group.addTask {
-                    let result = await self.translateWithDeepSeek(
+                    let result = await self.translateWithOpenAICompatible(
                         text: cleanText,
                         target: resolved.target,
-                        apiKey: config.deepseekApiKey,
-                        baseURL: config.deepseekBaseURL,
-                        model: config.deepseekModel
+                        provider: legacy
                     )
                     onResult(result)
                 }
@@ -235,29 +461,33 @@ public final class TranslationService: @unchecked Sendable {
         }
     }
 
-    // MARK: - Engine 1: DeepSeek API (OpenAI-Compatible)
+    // MARK: - Engine 1: OpenAI-Compatible Multi-Provider AI (Groq, DeepSeek, SiliconFlow, Qwen, GLM, Kimi, OpenRouter, Ollama...)
 
-    private func translateWithDeepSeek(
+    private func translateWithOpenAICompatible(
         text: String,
         target: TranslationTargetLanguage,
-        apiKey: String,
-        baseURL: String,
-        model: String
+        provider: AIProviderProfile
     ) async -> TranslationResult {
         let start = CFAbsoluteTimeGetCurrent()
-        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !key.isEmpty else {
+        let key = provider.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let modelShort = provider.model.split(separator: "/").last.map(String.init) ?? provider.model
+        let badgeTitle = modelShort.isEmpty ? provider.name : "\(provider.name) · \(modelShort)"
+        let uid = "ai.\(provider.id)"
+
+        if provider.requiresApiKey && key.isEmpty {
             return TranslationResult(
                 engine: .deepseek,
+                providerTitle: provider.name,
+                uniqueId: uid,
                 text: "",
                 targetLang: target.rawValue,
                 elapsedMs: 0,
-                error: "尚未配置 DeepSeek API Key，点击右侧按钮前往设置填写即可启用 AI 高质量翻译。",
+                error: "尚未配置 \(provider.name) API Key，点击右侧前往偏好设置填写即可启用 AI 翻译（也可切换 Groq / 硅基流动 / Ollama 等）。",
                 needsApiKey: true
             )
         }
 
-        let trimmedBase = baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let trimmedBase = provider.baseURL.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let endpointString = trimmedBase.hasSuffix("/chat/completions")
             ? trimmedBase
             : "\(trimmedBase.isEmpty ? "https://api.deepseek.com" : trimmedBase)/chat/completions"
@@ -265,17 +495,24 @@ public final class TranslationService: @unchecked Sendable {
         guard let url = URL(string: endpointString) else {
             return TranslationResult(
                 engine: .deepseek,
+                providerTitle: badgeTitle,
+                uniqueId: uid,
                 text: "",
                 targetLang: target.rawValue,
                 elapsedMs: 0,
-                error: "DeepSeek Base URL 格式无效"
+                error: "\(provider.name) Base URL 格式无效"
             )
         }
 
         var request = URLRequest(url: url)
         request.httpMethod = "POST"
-        request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        if !key.isEmpty {
+            request.setValue("Bearer \(key)", forHTTPHeaderField: "Authorization")
+        }
         request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if provider.id == "openrouter" {
+            request.setValue("QuickFind", forHTTPHeaderField: "X-Title")
+        }
 
         let isShortTerm = !text.contains("\n") && text.split(separator: " ").count <= 3 && text.count <= 36
         let systemPrompt: String
@@ -297,7 +534,7 @@ public final class TranslationService: @unchecked Sendable {
         }
 
         let body: [String: Any] = [
-            "model": model.isEmpty ? "deepseek-chat" : model,
+            "model": provider.model.isEmpty ? "deepseek-chat" : provider.model,
             "temperature": 0.2,
             "max_tokens": 4096,
             "messages": [
@@ -315,20 +552,24 @@ public final class TranslationService: @unchecked Sendable {
                 let errMsg = Self.parseOpenAIError(data) ?? "HTTP \(http.statusCode)"
                 return TranslationResult(
                     engine: .deepseek,
+                    providerTitle: badgeTitle,
+                    uniqueId: uid,
                     text: "",
                     targetLang: target.rawValue,
                     elapsedMs: elapsed,
-                    error: "DeepSeek 请求失败：\(errMsg)"
+                    error: "\(provider.name) 请求失败：\(errMsg)"
                 )
             }
 
             guard let content = Self.parseOpenAIChatContent(data), !content.isEmpty else {
                 return TranslationResult(
                     engine: .deepseek,
+                    providerTitle: badgeTitle,
+                    uniqueId: uid,
                     text: "",
                     targetLang: target.rawValue,
                     elapsedMs: elapsed,
-                    error: "DeepSeek 返回内容为空"
+                    error: "\(provider.name) 返回内容为空"
                 )
             }
 
@@ -338,6 +579,8 @@ public final class TranslationService: @unchecked Sendable {
                 let detail = lines.count > 1 ? lines.dropFirst().joined(separator: "\n") : nil
                 return TranslationResult(
                     engine: .deepseek,
+                    providerTitle: badgeTitle,
+                    uniqueId: uid,
                     text: primary,
                     detail: detail,
                     targetLang: target.rawValue,
@@ -346,6 +589,8 @@ public final class TranslationService: @unchecked Sendable {
             } else {
                 return TranslationResult(
                     engine: .deepseek,
+                    providerTitle: badgeTitle,
+                    uniqueId: uid,
                     text: content,
                     detail: nil,
                     targetLang: target.rawValue,
@@ -356,10 +601,12 @@ public final class TranslationService: @unchecked Sendable {
             let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
             return TranslationResult(
                 engine: .deepseek,
+                providerTitle: badgeTitle,
+                uniqueId: uid,
                 text: "",
                 targetLang: target.rawValue,
                 elapsedMs: elapsed,
-                error: "网络错误：\(error.localizedDescription)"
+                error: "\(provider.name) 网络错误：\(error.localizedDescription)"
             )
         }
     }

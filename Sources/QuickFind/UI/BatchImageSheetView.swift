@@ -27,6 +27,8 @@ struct BatchImageSheetView: View {
     @State private var isUpdatingDimensionField: Bool = false
 
     @State private var isRunningBatch: Bool = false
+    @State private var isCancellingBatch: Bool = false
+    @State private var activeBatchID: UUID?
     @State private var processedCount: Int = 0
     @State private var totalCount: Int = 0
     @State private var batchSummary: BatchProcessSummary?
@@ -444,11 +446,12 @@ struct BatchImageSheetView: View {
                 }
 
                 if isRunningBatch {
-                    Button("停止") {
+                    Button(isCancellingBatch ? "正在停止…" : "停止") {
+                        isCancellingBatch = true
                         batchTask?.cancel()
-                        isRunningBatch = false
                     }
                     .buttonStyle(.bordered)
+                    .disabled(isCancellingBatch)
                 } else {
                     Button {
                         startBatchProcess()
@@ -649,9 +652,10 @@ struct BatchImageSheetView: View {
                 .pickerStyle(.menu)
                 .frame(maxWidth: 270)
 
-                Toggle("绝不增大已压缩原图", isOn: $compressConfig.preventBloat)
+                Toggle("绝不增大已压缩原图（未改尺寸时生效）", isOn: $compressConfig.preventBloat)
                     .toggleStyle(.checkbox)
                     .font(.system(size: 11.5))
+                    .disabled(compressConfig.outputFormat != .keepOriginal && compressConfig.outputFormat != .autoSmallest)
 
                 Spacer()
             }
@@ -832,7 +836,10 @@ struct BatchImageSheetView: View {
         guard !targetURLs.isEmpty, !isRunningBatch else { return }
         let urls = targetURLs
         let cfg = compressConfig
+        let runID = UUID()
+        activeBatchID = runID
         isRunningBatch = true
+        isCancellingBatch = false
         processedCount = 0
         totalCount = urls.count
         liveReports = []
@@ -841,14 +848,17 @@ struct BatchImageSheetView: View {
         batchTask = Task {
             let summary = await BatchImageEngine.runBatchProcess(urls: urls, config: cfg) { done, total, report in
                 Task { @MainActor in
+                    guard self.activeBatchID == runID else { return }
                     self.processedCount = done
                     self.totalCount = total
                     self.liveReports.append(report)
                 }
             }
             await MainActor.run {
+                guard self.activeBatchID == runID else { return }
                 self.batchSummary = summary
                 self.isRunningBatch = false
+                self.isCancellingBatch = false
                 if cfg.destination == .overwriteOriginal {
                     self.onBatchOverwriteCompleted()
                 }

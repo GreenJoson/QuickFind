@@ -30,13 +30,14 @@ public final class FSEventsWatcher: @unchecked Sendable {
         UInt64(FSEventsGetCurrentEventId())
     }
 
+    @discardableResult
     public func start(
         paths: [String],
         sinceWhen: FSEventStreamEventId = FSEventStreamEventId(kFSEventStreamEventIdSinceNow)
-    ) {
+    ) -> Bool {
         stop()
         let existingPaths = paths.filter { FileManager.default.fileExists(atPath: $0) }
-        guard !existingPaths.isEmpty else { return }
+        guard !existingPaths.isEmpty else { return false }
 
         var context = FSEventStreamContext(
             version: 0,
@@ -82,12 +83,17 @@ public final class FSEventsWatcher: @unchecked Sendable {
             0.20,
             flags
         ) else {
-            return
+            return false
         }
 
         FSEventStreamSetDispatchQueue(streamRef, queue)
-        FSEventStreamStart(streamRef)
+        guard FSEventStreamStart(streamRef) else {
+            FSEventStreamInvalidate(streamRef)
+            FSEventStreamRelease(streamRef)
+            return false
+        }
         self.stream = streamRef
+        return true
     }
 
     public func stop() {
@@ -96,5 +102,7 @@ public final class FSEventsWatcher: @unchecked Sendable {
         FSEventStreamInvalidate(streamRef)
         FSEventStreamRelease(streamRef)
         self.stream = nil
+        // Drain any in-flight callback already executing on `queue` so callers can snapshot state cleanly.
+        queue.sync {}
     }
 }

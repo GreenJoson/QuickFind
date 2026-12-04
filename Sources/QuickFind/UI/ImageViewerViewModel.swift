@@ -76,6 +76,7 @@ public final class ImageViewerViewModel: ObservableObject {
     public var onDeletedFilePath: ((String) -> Void)?
 
     private var loadGeneration: UInt64 = 0
+    private var loadedImageURL: URL?
     private var adjustTask: Task<Void, Never>?
     private var estimateTask: Task<Void, Never>?
     private var slideshowTimer: Timer?
@@ -196,6 +197,7 @@ public final class ImageViewerViewModel: ObservableObject {
                 }
                 self.rawImage = cg
                 self.displayedImage = cg
+                self.loadedImageURL = url.standardizedFileURL
                 self.metadata = ImageViewerService.readMetadata(url: url, cgImage: cg)
                 if self.exportResizeConfig.mode == .customPixels {
                     self.exportResizeConfig.customWidth = cg.width
@@ -351,6 +353,7 @@ public final class ImageViewerViewModel: ObservableObject {
         loadGeneration &+= 1
         imageURLs = []
         currentIndex = 0
+        loadedImageURL = nil
         rawImage = cg
         displayedImage = cg
         zoomScale = 0
@@ -369,13 +372,19 @@ public final class ImageViewerViewModel: ObservableObject {
     }
 
     public func deleteCurrentImageToTrash() {
+        // Never allow accidental deletion while cropping or while async image decoding hasn't caught up to currentURL
+        guard !isCropMode else { return }
         guard let url = currentURL else {
             if rawImage != nil {
                 rawImage = nil
                 displayedImage = nil
+                loadedImageURL = nil
                 metadata = nil
                 showStatus("已关闭当前剪贴板图片")
             }
+            return
+        }
+        guard !isLoading, loadedImageURL == url.standardizedFileURL else {
             return
         }
         stopSlideshow()
@@ -475,12 +484,17 @@ public final class ImageViewerViewModel: ObservableObject {
 
         let w = CGFloat(currentImg.width)
         let h = CGFloat(currentImg.height)
-        // Normalized rect uses top-left origin (0...1), matching CGImage.cropping(to:)
+        // Normalized rect uses top-left origin (0...1), matching CGImage.cropping(to:).
+        // Floor min edges and ceil max edges before subtracting so fractional boundaries never lose a pixel column/row.
+        let minX = max(0, floor(normRect.minX * w))
+        let maxX = min(w, ceil(normRect.maxX * w))
+        let minY = max(0, floor(normRect.minY * h))
+        let maxY = min(h, ceil(normRect.maxY * h))
         let pxRect = CGRect(
-            x: max(0, floor(normRect.minX * w)),
-            y: max(0, floor(normRect.minY * h)),
-            width: max(2, ceil(normRect.width * w)),
-            height: max(2, ceil(normRect.height * h))
+            x: minX,
+            y: minY,
+            width: max(0, maxX - minX),
+            height: max(0, maxY - minY)
         ).intersection(CGRect(x: 0, y: 0, width: w, height: h))
 
         guard !pxRect.isNull, pxRect.width >= 4, pxRect.height >= 4,

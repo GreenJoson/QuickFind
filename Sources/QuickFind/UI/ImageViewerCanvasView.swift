@@ -307,6 +307,7 @@ final class ImageViewerCanvasNSView: NSView {
                 return true
             default:
                 if event.keyCode == 51 || event.keyCode == 117 { // ⌘+Backspace / ⌘+Delete
+                    guard !isCropMode, !event.isARepeat else { return true }
                     actions?.onDeleteToTrash()
                     return true
                 }
@@ -325,6 +326,8 @@ final class ImageViewerCanvasNSView: NSView {
                 onCancelCrop?()
                 return
             }
+            // Ignore navigation/delete keys while actively framing a crop
+            return
         }
 
         switch event.keyCode {
@@ -335,6 +338,7 @@ final class ImageViewerCanvasNSView: NSView {
         case 49: // Space
             actions?.onToggleSlideshow()
         case 51, 117: // Backspace / Forward Delete
+            guard !event.isARepeat else { return }
             actions?.onDeleteToTrash()
         default:
             super.keyDown(with: event)
@@ -415,7 +419,7 @@ final class ImageViewerCanvasNSView: NSView {
 
         let deleteItem = NSMenuItem(title: acts.hasFileOnDisk ? "移到废纸篓 (Delete)" : "关闭剪贴板图片 (Delete)", action: #selector(ctxDeleteToTrash), keyEquivalent: "")
         deleteItem.target = self
-        deleteItem.isEnabled = hasImage
+        deleteItem.isEnabled = hasImage && !isCropMode
         menu.addItem(deleteItem)
 
         return menu

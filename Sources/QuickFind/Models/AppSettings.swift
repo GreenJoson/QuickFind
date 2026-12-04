@@ -280,11 +280,13 @@ public final class AppSettings: ObservableObject {
         static let deepseekApiKey = "qf.tr.deepseekApiKey"
         static let deepseekBaseURL = "qf.tr.deepseekBaseURL"
         static let deepseekModel = "qf.tr.deepseekModel"
+        static let aiProvidersJSON = "qf.tr.aiProvidersJSON"
         static let enableGoogle = "qf.tr.enableGoogle"
         static let enableYoudao = "qf.tr.enableYoudao"
         static let enableMyMemory = "qf.tr.enableMyMemory"
         static let enableSystemDict = "qf.tr.enableSystemDict"
         static let defaultsVersion = "qf.defaultsVersion"
+        static let appLanguage = "qf.ui.appLanguage"
         static let sidebarCollapsed = "qf.ui.sidebarCollapsed"
         static let regionCaptureHotkeyPresetId = "qf.cap.regionHotkeyPresetId"
         static let fullCaptureHotkeyPresetId = "qf.cap.fullHotkeyPresetId"
@@ -421,6 +423,14 @@ public final class AppSettings: ObservableObject {
         didSet { defaults.set(deepseekModel, forKey: Keys.deepseekModel) }
     }
 
+    @Published public var aiProviders: [AIProviderProfile] {
+        didSet {
+            if let data = try? JSONEncoder().encode(aiProviders) {
+                defaults.set(data, forKey: Keys.aiProvidersJSON)
+            }
+        }
+    }
+
     @Published public var enableGoogle: Bool {
         didSet { defaults.set(enableGoogle, forKey: Keys.enableGoogle) }
     }
@@ -438,6 +448,10 @@ public final class AppSettings: ObservableObject {
     }
 
     // MARK: - Sidebar, Capture & Screen Recording Settings
+
+    @Published public var appLanguage: AppLanguage {
+        didSet { defaults.set(appLanguage.rawValue, forKey: Keys.appLanguage) }
+    }
 
     @Published public var sidebarCollapsed: Bool {
         didSet { defaults.set(sidebarCollapsed, forKey: Keys.sidebarCollapsed) }
@@ -577,8 +591,10 @@ public final class AppSettings: ObservableObject {
             defaults.set(3, forKey: Keys.defaultsVersion)
         }
         if savedVersion < 4 {
-            // Default to keeping QuickFind visible on screenshot so users can freely capture QuickFind itself or any other window
-            defaults.set(false, forKey: Keys.captureHideMainWindow)
+            // Only apply the new non-hiding default when the user has not explicitly configured it
+            if defaults.object(forKey: Keys.captureHideMainWindow) == nil {
+                defaults.set(false, forKey: Keys.captureHideMainWindow)
+            }
             defaults.set(4, forKey: Keys.defaultsVersion)
         }
 
@@ -597,16 +613,28 @@ public final class AppSettings: ObservableObject {
             self.autoReindexMinutes = 30
         }
 
-        self.enableDeepSeek = defaults.object(forKey: Keys.enableDeepSeek) as? Bool ?? true
-        self.deepseekApiKey = defaults.string(forKey: Keys.deepseekApiKey) ?? ""
-        self.deepseekBaseURL = defaults.string(forKey: Keys.deepseekBaseURL) ?? "https://api.deepseek.com"
-        self.deepseekModel = defaults.string(forKey: Keys.deepseekModel) ?? "deepseek-chat"
+        let initEnableDeepSeek = defaults.object(forKey: Keys.enableDeepSeek) as? Bool ?? true
+        let initDeepSeekKey = defaults.string(forKey: Keys.deepseekApiKey) ?? ""
+        let initDeepSeekBaseURL = defaults.string(forKey: Keys.deepseekBaseURL) ?? "https://api.deepseek.com"
+        let initDeepSeekModel = defaults.string(forKey: Keys.deepseekModel) ?? "deepseek-chat"
+        self.enableDeepSeek = initEnableDeepSeek
+        self.deepseekApiKey = initDeepSeekKey
+        self.deepseekBaseURL = initDeepSeekBaseURL
+        self.deepseekModel = initDeepSeekModel
+        self.aiProviders = Self.loadOrMigrateAIProviders(
+            defaults: defaults,
+            legacyEnableDeepSeek: initEnableDeepSeek,
+            legacyKey: initDeepSeekKey,
+            legacyBaseURL: initDeepSeekBaseURL,
+            legacyModel: initDeepSeekModel
+        )
         self.enableGoogle = defaults.object(forKey: Keys.enableGoogle) as? Bool ?? true
         self.enableYoudao = defaults.object(forKey: Keys.enableYoudao) as? Bool ?? true
         self.enableMyMemory = defaults.object(forKey: Keys.enableMyMemory) as? Bool ?? true
         self.enableSystemDict = defaults.object(forKey: Keys.enableSystemDict) as? Bool ?? true
 
         let defaultCaptureDir = (home as NSString).appendingPathComponent("Pictures/QuickFind")
+        self.appLanguage = AppLanguage(rawValue: defaults.string(forKey: Keys.appLanguage) ?? "") ?? .system
         self.sidebarCollapsed = defaults.object(forKey: Keys.sidebarCollapsed) as? Bool ?? false
         self.regionCaptureHotkeyPresetId = defaults.string(forKey: Keys.regionCaptureHotkeyPresetId) ?? HotkeyPreset.optionA.id
         self.fullCaptureHotkeyPresetId = defaults.string(forKey: Keys.fullCaptureHotkeyPresetId) ?? HotkeyPreset.optionShiftA.id
@@ -640,12 +668,39 @@ public final class AppSettings: ObservableObject {
         return url
     }
 
+    private static func loadOrMigrateAIProviders(
+        defaults: UserDefaults,
+        legacyEnableDeepSeek: Bool,
+        legacyKey: String,
+        legacyBaseURL: String,
+        legacyModel: String
+    ) -> [AIProviderProfile] {
+        let defaultsList = AIProviderProfile.defaultProfiles()
+        if let raw = defaults.data(forKey: Keys.aiProvidersJSON),
+           let saved = try? JSONDecoder().decode([AIProviderProfile].self, from: raw),
+           !saved.isEmpty {
+            // Merge any newly added built-in presets while preserving user's saved keys & order
+            let savedById = Dictionary(uniqueKeysWithValues: saved.map { ($0.id, $0) })
+            return defaultsList.map { preset in savedById[preset.id] ?? preset }
+        }
+        return defaultsList.map { profile in
+            guard profile.id == "deepseek" else { return profile }
+            var migrated = profile
+            migrated.enabled = legacyEnableDeepSeek
+            migrated.apiKey = legacyKey
+            if !legacyBaseURL.isEmpty { migrated.baseURL = legacyBaseURL }
+            if !legacyModel.isEmpty { migrated.model = legacyModel }
+            return migrated
+        }
+    }
+
     public func snapshotTranslationConfig() -> TranslationConfig {
         TranslationConfig(
             enableDeepSeek: enableDeepSeek,
             deepseekApiKey: deepseekApiKey,
             deepseekBaseURL: deepseekBaseURL,
             deepseekModel: deepseekModel,
+            aiProviders: aiProviders,
             enableGoogle: enableGoogle,
             enableYoudao: enableYoudao,
             enableMyMemory: enableMyMemory,

@@ -4,10 +4,10 @@ import Foundation
 public enum AppBrandInfo {
     public static let name = "QuickFind"
     public static var version: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.1.0"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.2.0"
     }
     public static var build: String {
-        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "3"
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "4"
     }
     public static var versionDisplay: String {
         "v\(version)"
@@ -25,15 +25,16 @@ public enum WorkspaceTab: String, CaseIterable, Identifiable, Sendable {
 
     public var id: String { rawValue }
 
+    @MainActor
     public var title: String {
         switch self {
-        case .search: return "文件搜索"
-        case .translate: return "即时翻译"
-        case .viewer: return "看图预览"
-        case .capture: return "截图与标注"
-        case .recorder: return "桌面录屏"
-        case .cleaner: return "磁盘清理"
-        case .settings: return "偏好设置"
+        case .search: return L10n.t("文件搜索")
+        case .translate: return L10n.t("即时翻译")
+        case .viewer: return L10n.t("看图预览")
+        case .capture: return L10n.t("截图与标注")
+        case .recorder: return L10n.t("桌面录屏")
+        case .cleaner: return L10n.t("磁盘清理")
+        case .settings: return L10n.t("偏好设置")
         }
     }
 

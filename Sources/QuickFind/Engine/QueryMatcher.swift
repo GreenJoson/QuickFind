@@ -162,7 +162,13 @@ public struct CompiledQuery: Sendable {
 
         // Shorter filenames & shallower paths rank slightly higher
         score -= min(entry.name.count, 120)
-        if entry.isDirectory {
+        if entry.isApplication {
+            // Prioritize macOS Applications (.app) cleanly above regular files & folders for instant app launching!
+            score += 50_000
+            if entry.path.hasPrefix("/Applications/") || entry.path.hasPrefix("/System/Applications/") {
+                score += 2_000
+            }
+        } else if entry.isDirectory {
             score += 15
         }
         return (score, mergeRanges(highlights))
@@ -183,28 +189,36 @@ public struct CompiledQuery: Sendable {
             } else {
                 target = caseSensitive ? entry.name : entry.lowerName
             }
-            guard let range = target.range(of: needle) else {
-                return (false, 0, nil)
+            if let range = target.range(of: needle) {
+                var tokenScore = 100
+                if !matchPath {
+                    let appStemMatch = entry.isApplication && !caseSensitive && target == (needle + ".app")
+                    if target == needle || appStemMatch {
+                        tokenScore += 1000
+                    } else if range.lowerBound == target.startIndex {
+                        tokenScore += 450
+                    } else {
+                        let offset = target.distance(from: target.startIndex, to: range.lowerBound)
+                        tokenScore += max(0, 120 - offset * 4)
+                    }
+                }
+                let nameRange: Range<String.Index>? = matchPath ? nil : mapRange(range, from: target, to: entry.name)
+                return (true, tokenScore, nameRange)
             }
-            var tokenScore = 100
-            if !matchPath {
-                if target == needle {
-                    tokenScore += 1000
-                } else if range.lowerBound == target.startIndex {
-                    tokenScore += 450
-                } else {
-                    // Slight preference for matches closer to start
-                    let offset = target.distance(from: target.startIndex, to: range.lowerBound)
-                    tokenScore += max(0, 120 - offset * 4)
+            // Also match localized macOS Application display name (e.g. "微信" -> WeChat.app, "终端" -> Terminal.app)
+            if !matchPath && !entry.lowerAlias.isEmpty {
+                let aliasNeedle = caseSensitive ? needle.lowercased() : needle
+                if let aliasRange = entry.lowerAlias.range(of: aliasNeedle) {
+                    var tokenScore = 100
+                    if entry.lowerAlias == aliasNeedle {
+                        tokenScore += 1000
+                    } else if aliasRange.lowerBound == entry.lowerAlias.startIndex {
+                        tokenScore += 450
+                    }
+                    return (true, tokenScore, nil)
                 }
             }
-            let nameRange: Range<String.Index>?
-            if !matchPath {
-                nameRange = mapRange(range, from: target, to: entry.name)
-            } else {
-                nameRange = nil
-            }
-            return (true, tokenScore, nameRange)
+            return (false, 0, nil)
 
         case .regex(let regex, let matchPath, let requiredLowerLiterals):
             if !requiredLowerLiterals.isEmpty {
@@ -281,7 +295,7 @@ public struct CompiledQuery: Sendable {
         return false
     }
 
-    /// Convert glob wildcard pattern (`*.txt`, `misir*.apk`, `xx?.log`) to a regex pattern.
+    /// Convert glob wildcard pattern (`*.txt`, `demo*.apk`, `xx?.log`) to a regex pattern.
     /// Does not force `^` at start so `test*.apk` also matches `DemoApp-test-1.apk` (prefix matches still rank highest).
     static func globToRegexPattern(_ glob: String, matchPath: Bool) -> String {
         var result = ""

@@ -60,9 +60,13 @@ public final class FileIndex: @unchecked Sendable {
     private var lastIndexedAt: Date?
     private var lastDurationSeconds: Double = 0
     private var lastEventId: UInt64 = 0
+    private var isCheckpointComplete: Bool = false
+    private var isReplayingHistory: Bool = false
+    private let cacheDirectoryOverride: URL?
 
     private struct IndexCheckpointMeta: Codable {
         let lastEventId: UInt64
+        let expectedEntryCount: Int
         let roots: [String]
         let excludedNames: [String]
         let excludedSubpaths: [String]
@@ -98,8 +102,9 @@ public final class FileIndex: @unchecked Sendable {
         ".xcworkspace"
     ]
 
-    public init(config: IndexConfig) {
+    public init(config: IndexConfig, cacheDirectory: URL? = nil) {
         self.currentConfig = config
+        self.cacheDirectoryOverride = cacheDirectory
         self.watcher = FSEventsWatcher { [weak self] records in
             self?.handleFSEvents(records)
         }
@@ -109,10 +114,15 @@ public final class FileIndex: @unchecked Sendable {
         let loaded = loadCacheFromDisk()
         let savedMeta = loadCheckpointMetaFromDisk()
 
+        lock.lock()
+        let loadedCount = entries.count
+        lock.unlock()
+
         let canResumeIncrementally: Bool
         if loaded,
            let meta = savedMeta,
            meta.matches(currentConfig),
+           meta.expectedEntryCount == loadedCount,
            meta.lastEventId > 0,
            meta.lastEventId != UInt64(kFSEventStreamEventIdSinceNow) {
             let ageDays = Date().timeIntervalSince(meta.savedAt) / 86_400.0
@@ -127,25 +137,41 @@ public final class FileIndex: @unchecked Sendable {
             lock.lock()
             lastEventId = meta.lastEventId
             lastIndexedAt = meta.savedAt
+            isCheckpointComplete = true
+            isReplayingHistory = true
             lock.unlock()
+            // Ensure installed macOS applications (/Applications, /System/Applications) are always indexed & searchable!
+            mergeInstalledApplicationsIfNeeded()
             notifyStats()
             // Resume kernel FSEvents from exact saved event ID — replays ONLY changes made while app was quit!
-            watcher?.start(paths: currentConfig.roots, sinceWhen: FSEventStreamEventId(meta.lastEventId))
+            let watchPaths = Self.watchRootsWithApplications(currentConfig.roots)
+            let started = watcher?.start(paths: watchPaths, sinceWhen: FSEventStreamEventId(meta.lastEventId)) ?? false
+            if !started {
+                lock.lock()
+                isCheckpointComplete = false
+                isReplayingHistory = false
+                lock.unlock()
+                rebuildIndex(config: currentConfig)
+            }
         } else {
             if loaded {
+                mergeInstalledApplicationsIfNeeded()
                 notifyStats()
             }
-            let baselineId = FSEventsWatcher.currentKernelEventId()
             lock.lock()
-            lastEventId = baselineId
+            isCheckpointComplete = false
+            isReplayingHistory = false
             lock.unlock()
-            watcher?.start(paths: currentConfig.roots)
+            _ = watcher?.start(paths: Self.watchRootsWithApplications(currentConfig.roots))
             rebuildIndex(config: currentConfig)
         }
     }
 
-    /// Flushes the binary index and latest FSEvents checkpoint to disk synchronously (e.g. before app termination).
-    public func flushCacheSynchronously() {
+    /// Freezes FSEvents callbacks and flushes the binary index + consistent checkpoint synchronously before app termination.
+    public func flushCacheSynchronously(stopWatcher: Bool = true) {
+        if stopWatcher {
+            watcher?.stop()
+        }
         persistenceQueue.sync {
             pendingPersistWorkItem?.cancel()
             pendingPersistWorkItem = nil
@@ -172,11 +198,17 @@ public final class FileIndex: @unchecked Sendable {
         let shouldRebuild: Bool
         lock.lock()
         shouldRebuild = forceRebuild || (config != currentConfig)
-        currentConfig = config
+        if shouldRebuild {
+            currentConfig = config
+            isCheckpointComplete = false
+            isReplayingHistory = false
+        }
         lock.unlock()
 
         if shouldRebuild {
-            watcher?.start(paths: config.roots)
+            // Invalidate old checkpoint meta immediately so exiting mid-rebuild never treats stale data as valid
+            try? FileManager.default.removeItem(at: checkpointMetaURL)
+            _ = watcher?.start(paths: Self.watchRootsWithApplications(config.roots))
             rebuildIndex(config: config)
         }
     }
@@ -190,7 +222,8 @@ public final class FileIndex: @unchecked Sendable {
         let activeConfig = currentConfig
         scanGeneration &+= 1
         let gen = scanGeneration
-        lastEventId = max(lastEventId, preScanEventId)
+        isCheckpointComplete = false
+        isReplayingHistory = false
         deletedTombstones.removeAll()
         liveAdditionsDuringScan.removeAll()
         isIndexing = true
@@ -217,6 +250,15 @@ public final class FileIndex: @unchecked Sendable {
             // Expand one level inside fastDirs so large folders like ~/Projects split across all CPU cores!
             var expandedFastDirs: [String] = []
             var initialEntries = discovery.rootEntries
+            // Always include installed macOS Applications (/Applications, /System/Applications, ~/Applications)
+            // so users can launch any app instantly at the top of search results!
+            let installedApps = Self.discoverInstalledApplications()
+            if !installedApps.isEmpty {
+                var existingSet = Set(initialEntries.map(\.path))
+                for app in installedApps where existingSet.insert(app.path).inserted {
+                    initialEntries.append(app)
+                }
+            }
             for fastDir in discovery.fastDirs {
                 let (children, subDirs) = Self.listSingleDirectory(dirPath: fastDir, config: activeConfig)
                 initialEntries.append(contentsOf: children)
@@ -225,7 +267,7 @@ public final class FileIndex: @unchecked Sendable {
 
             let accumulator = ScanAccumulator(initial: initialEntries)
 
-            let publishProgress: @Sendable (_ force: Bool, _ markComplete: Bool) -> Void = { [weak self] force, markComplete in
+            let publishProgress: @Sendable (_ force: Bool, _ markComplete: Bool, _ commitCheckpoint: Bool) -> Void = { [weak self] force, markComplete, commitCheckpoint in
                 guard let self = self, !isCancelled() else { return }
                 guard let snapshot = accumulator.snapshotIfDue(force: force) else { return }
 
@@ -268,10 +310,16 @@ public final class FileIndex: @unchecked Sendable {
                     // Never leave stale index mappings pointing to swapped entries during incremental scan
                     self.pathToIndex.removeAll(keepingCapacity: true)
                 }
+                if commitCheckpoint {
+                    // Only advance checkpoint to preScanEventId once ALL scan workers (including TCC dirs) finish!
+                    // Using preScanEventId guarantees any events created during the scan are replayed cleanly, never skipped.
+                    self.lastEventId = max(self.lastEventId, preScanEventId)
+                    self.isCheckpointComplete = true
+                }
                 self.lock.unlock()
 
                 self.notifyStats()
-                if markComplete || force {
+                if commitCheckpoint || markComplete || force {
                     self.scheduleSaveCacheToDisk()
                 }
             }
@@ -279,7 +327,7 @@ public final class FileIndex: @unchecked Sendable {
             let absorbBatch: @Sendable ([FileEntry]) -> Void = { batch in
                 guard !batch.isEmpty, !isCancelled() else { return }
                 accumulator.append(batch)
-                publishProgress(false, false)
+                publishProgress(false, false, false)
             }
 
             // Step 2: Parallel zero-lstat BFS across expanded fast directories (Projects/*, Data/*, etc.)
@@ -309,7 +357,8 @@ public final class FileIndex: @unchecked Sendable {
             guard !isCancelled() else { return }
 
             // Fast user directories (Projects, Data, etc.) are now 100% indexed & cached!
-            publishProgress(true, discovery.tccDirs.isEmpty)
+            let noTCC = discovery.tccDirs.isEmpty
+            publishProgress(true, noTCC, noTCC)
 
             // Step 3: Isolated detached workers for TCC-protected folders (Desktop, Documents, Downloads, Movies, Music, Pictures, Library)
             if !discovery.tccDirs.isEmpty {
@@ -325,19 +374,20 @@ public final class FileIndex: @unchecked Sendable {
                             isCancelled: isCancelled,
                             onBatch: absorbBatch
                         )
-                        publishProgress(true, false)
+                        publishProgress(true, false, false)
                     }
                 }
 
                 let waitResult = tccGroup.wait(timeout: .now() + 4.0)
                 if !isCancelled() {
-                    publishProgress(true, true)
+                    let allDoneNow = (waitResult == .success)
+                    publishProgress(true, true, allDoneNow)
                 }
 
                 if waitResult == .timedOut {
                     tccGroup.notify(queue: self.scanQueue) {
                         if !isCancelled() {
-                            publishProgress(true, true)
+                            publishProgress(true, true, true)
                         }
                     }
                 }
@@ -589,15 +639,21 @@ public final class FileIndex: @unchecked Sendable {
 
     private func handleFSEvents(_ records: [FSEventRecord]) {
         let historyDoneFlag = UInt32(kFSEventStreamEventFlagHistoryDone)
+        let mustScanFlag = UInt32(kFSEventStreamEventFlagMustScanSubDirs)
+        let wrappedFlag = UInt32(kFSEventStreamEventFlagEventIdsWrapped)
+        let rootChangedFlag = UInt32(kFSEventStreamEventFlagRootChanged)
         let droppedFlags = UInt32(
             kFSEventStreamEventFlagKernelDropped
             | kFSEventStreamEventFlagUserDropped
             | kFSEventStreamEventFlagEventIdsWrapped
             | kFSEventStreamEventFlagRootChanged
+            | kFSEventStreamEventFlagMustScanSubDirs
         )
 
         var maxSeenId: UInt64 = 0
         var needsFullRescan = false
+        var sawWrapped = false
+        var sawRootChanged = false
         var sawHistoryDone = false
 
         for rec in records {
@@ -607,21 +663,40 @@ public final class FileIndex: @unchecked Sendable {
             if (rec.flags & historyDoneFlag) != 0 {
                 sawHistoryDone = true
             }
+            if (rec.flags & wrappedFlag) != 0 {
+                sawWrapped = true
+            }
+            if (rec.flags & rootChangedFlag) != 0 {
+                sawRootChanged = true
+            }
             if (rec.flags & droppedFlags) != 0 {
                 needsFullRescan = true
             }
         }
 
         lock.lock()
-        if maxSeenId > lastEventId {
-            lastEventId = maxSeenId
-        }
         let config = currentConfig
         let knownPathsSnapshot = pathToIndex
+        if needsFullRescan {
+            isCheckpointComplete = false
+            isReplayingHistory = false
+            if sawWrapped {
+                lastEventId = 0
+            }
+        }
         lock.unlock()
 
         if needsFullRescan {
-            rebuildIndex(config: config)
+            try? FileManager.default.removeItem(at: checkpointMetaURL)
+            if sawRootChanged || sawWrapped {
+                DispatchQueue.global(qos: .utility).async { [weak self] in
+                    guard let self = self else { return }
+                    _ = self.watcher?.start(paths: Self.watchRootsWithApplications(config.roots))
+                    self.rebuildIndex(config: config)
+                }
+            } else {
+                rebuildIndex(config: config)
+            }
             return
         }
 
@@ -640,7 +715,6 @@ public final class FileIndex: @unchecked Sendable {
         var removals: [String] = []
         var removedDirPrefixes: [String] = []
 
-        let mustScanFlag = UInt32(kFSEventStreamEventFlagMustScanSubDirs)
         let renamedFlag = UInt32(kFSEventStreamEventFlagItemRenamed)
 
         for (path, flags) in mergedFlagsByPath {
@@ -666,10 +740,6 @@ public final class FileIndex: @unchecked Sendable {
                 )
                 additionsOrUpdates.append(entry)
 
-                // IMPORTANT: With kFSEventStreamCreateFlagFileEvents, FSEvents already sends individual events
-                // for every new/modified file! NEVER recursively scan an already-indexed parent directory when
-                // its mtime changes — ONLY scan inside a brand-new renamed-in directory (or MustScanSubDirs),
-                // capped to 4,000 entries so the FSEvents serial queue NEVER stalls!
                 let isBrandNewDir = isDir && !isSymlink && !Self.isSkippedBundle(name) && (knownPathsSnapshot[path] == nil)
                 let needsSubtree = isBrandNewDir && ((flags & (renamedFlag | mustScanFlag)) != 0)
                 if needsSubtree {
@@ -689,16 +759,12 @@ public final class FileIndex: @unchecked Sendable {
             }
         }
 
-        guard !additionsOrUpdates.isEmpty || !removals.isEmpty else {
-            if sawHistoryDone || maxSeenId > 0 {
-                scheduleSaveCacheToDisk()
-            }
-            return
-        }
-
+        // Apply index mutations AND advance lastEventId atomically together so checkpoint never overtakes unprocessed events!
+        var hadMutations = false
         lock.lock()
         let removalSet = Set(removals)
         if !removalSet.isEmpty {
+            hadMutations = true
             for r in removalSet {
                 liveAdditionsDuringScan.removeValue(forKey: r)
             }
@@ -715,8 +781,7 @@ public final class FileIndex: @unchecked Sendable {
             }
         }
 
-        // Ensure pathToIndex is populated if this arrived before initial pathToIndex build
-        if pathToIndex.isEmpty && !entries.isEmpty {
+        if !additionsOrUpdates.isEmpty && pathToIndex.isEmpty && !entries.isEmpty {
             var dict: [String: Int] = Dictionary(minimumCapacity: entries.count + additionsOrUpdates.count)
             for (idx, item) in entries.enumerated() {
                 dict[item.path] = idx
@@ -725,6 +790,7 @@ public final class FileIndex: @unchecked Sendable {
         }
 
         for item in additionsOrUpdates {
+            hadMutations = true
             deletedTombstones.remove(item.path)
             if isIndexing {
                 liveAdditionsDuringScan[item.path] = item
@@ -736,10 +802,99 @@ public final class FileIndex: @unchecked Sendable {
                 entries.append(item)
             }
         }
+
+        if maxSeenId > lastEventId {
+            lastEventId = maxSeenId
+        }
+        if sawHistoryDone {
+            isReplayingHistory = false
+        }
         lock.unlock()
 
-        notifyStats()
-        scheduleSaveCacheToDisk()
+        if hadMutations {
+            notifyStats()
+            scheduleSaveCacheToDisk()
+        } else if sawHistoryDone || maxSeenId > 0 {
+            scheduleSaveCacheToDisk()
+        }
+    }
+
+    // MARK: - Fast macOS Application Discovery (/Applications, /System/Applications, ~/Applications)
+
+    private static func watchRootsWithApplications(_ roots: [String]) -> [String] {
+        var combined = roots
+        let appDirs = ["/Applications", "/System/Applications"]
+        for dir in appDirs where FileManager.default.fileExists(atPath: dir) && !combined.contains(dir) {
+            combined.append(dir)
+        }
+        return combined
+    }
+
+    /// Quickly discovers top-level `.app` bundles (depth <= 2) across standard macOS Application folders
+    /// along with localized display names (e.g. WeChat.app <-> 微信) so apps always rank #1 in search.
+    public static func discoverInstalledApplications() -> [FileEntry] {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let searchRoots = [
+            "/Applications",
+            "/System/Applications",
+            "/System/Applications/Utilities",
+            home + "/Applications"
+        ]
+        let fm = FileManager.default
+        var results: [FileEntry] = []
+        var seen: Set<String> = []
+
+        func scanApps(in dirPath: String, depth: Int) {
+            guard let items = try? fm.contentsOfDirectory(atPath: dirPath) else { return }
+            for name in items {
+                if name.hasPrefix(".") { continue }
+                let fullPath = (dirPath == "/" ? "/\(name)" : "\(dirPath)/\(name)")
+                let stdPath = (fullPath as NSString).standardizingPath
+                if name.lowercased().hasSuffix(".app") {
+                    guard seen.insert(stdPath).inserted else { continue }
+                    var st = stat()
+                    let mtime: TimeInterval = (lstat(stdPath, &st) == 0) ? TimeInterval(st.st_mtimespec.tv_sec) : 0
+                    let localized = fm.displayName(atPath: stdPath)
+                    let stem = (name as NSString).deletingPathExtension
+                    let alias = (localized.lowercased() != stem.lowercased() && localized.lowercased() != name.lowercased()) ? localized : nil
+                    results.append(FileEntry(
+                        path: stdPath,
+                        name: name,
+                        parentPath: dirPath,
+                        isDirectory: true,
+                        size: 0,
+                        modifiedAt: mtime,
+                        aliasName: alias
+                    ))
+                } else if depth < 1 {
+                    var isDir: ObjCBool = false
+                    if fm.fileExists(atPath: stdPath, isDirectory: &isDir), isDir.boolValue {
+                        scanApps(in: stdPath, depth: depth + 1)
+                    }
+                }
+            }
+        }
+
+        for root in searchRoots where fm.fileExists(atPath: root) {
+            scanApps(in: root, depth: 0)
+        }
+        return results
+    }
+
+    private func mergeInstalledApplicationsIfNeeded() {
+        let apps = Self.discoverInstalledApplications()
+        guard !apps.isEmpty else { return }
+        lock.lock()
+        for app in apps {
+            if let existingIdx = pathToIndex[app.path], existingIdx < entries.count {
+                // Refresh entry to attach localized aliasName (cached binary stores path only)
+                entries[existingIdx] = app
+            } else {
+                pathToIndex[app.path] = entries.count
+                entries.append(app)
+            }
+        }
+        lock.unlock()
     }
 
     // MARK: - Zero-lstat High-Speed BFS POSIX Scanner
@@ -954,22 +1109,27 @@ public final class FileIndex: @unchecked Sendable {
 
     // MARK: - Fast Disk Cache Persistence
 
-    private static var cacheFileURL: URL {
+    private var cacheDirectoryURL: URL {
+        if let override = cacheDirectoryOverride {
+            try? FileManager.default.createDirectory(at: override, withIntermediateDirectories: true)
+            return override
+        }
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
         let dir = appSupport.appendingPathComponent("QuickFind", isDirectory: true)
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("index_v1.bin")
+        return dir
     }
 
-    private static var checkpointMetaURL: URL {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
-        let dir = appSupport.appendingPathComponent("QuickFind", isDirectory: true)
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        return dir.appendingPathComponent("index_meta.json")
+    private var cacheFileURL: URL {
+        cacheDirectoryURL.appendingPathComponent("index_v1.bin")
+    }
+
+    private var checkpointMetaURL: URL {
+        cacheDirectoryURL.appendingPathComponent("index_meta.json")
     }
 
     private func loadCheckpointMetaFromDisk() -> IndexCheckpointMeta? {
-        guard let data = try? Data(contentsOf: Self.checkpointMetaURL) else { return nil }
+        guard let data = try? Data(contentsOf: checkpointMetaURL) else { return nil }
         return try? JSONDecoder().decode(IndexCheckpointMeta.self, from: data)
     }
 
@@ -989,8 +1149,8 @@ public final class FileIndex: @unchecked Sendable {
         lock.lock()
         let snapshot = entries
         let cfg = currentConfig
-        let evId = max(lastEventId, FSEventsWatcher.currentKernelEventId())
-        lastEventId = evId
+        let evId = lastEventId
+        let canCommitCheckpoint = isCheckpointComplete && !isReplayingHistory && evId > 0
         lock.unlock()
 
         var data = Data()
@@ -1015,24 +1175,35 @@ public final class FileIndex: @unchecked Sendable {
             data.append(contentsOf: pathBytes.prefix(Int(pathLen)))
         }
 
-        try? data.write(to: Self.cacheFileURL, options: .atomic)
+        // Write index binary atomically FIRST; ONLY commit checkpoint metadata if binary write succeeds AND scan is 100% complete!
+        do {
+            try data.write(to: cacheFileURL, options: .atomic)
+        } catch {
+            return
+        }
 
-        let meta = IndexCheckpointMeta(
-            lastEventId: evId,
-            roots: cfg.roots,
-            excludedNames: Array(cfg.excludedNames).sorted(),
-            excludedSubpaths: cfg.excludedSubpaths,
-            includeHiddenFiles: cfg.includeHiddenFiles,
-            savedAt: Date()
-        )
-        if let metaData = try? JSONEncoder().encode(meta) {
-            try? metaData.write(to: Self.checkpointMetaURL, options: .atomic)
+        if canCommitCheckpoint {
+            let meta = IndexCheckpointMeta(
+                lastEventId: evId,
+                expectedEntryCount: snapshot.count,
+                roots: cfg.roots,
+                excludedNames: Array(cfg.excludedNames).sorted(),
+                excludedSubpaths: cfg.excludedSubpaths,
+                includeHiddenFiles: cfg.includeHiddenFiles,
+                savedAt: Date()
+            )
+            if let metaData = try? JSONEncoder().encode(meta) {
+                try? metaData.write(to: checkpointMetaURL, options: .atomic)
+            }
+        } else {
+            // Never pair an incomplete/rebuilding index with a stale checkpoint meta!
+            try? FileManager.default.removeItem(at: checkpointMetaURL)
         }
     }
 
     @discardableResult
     private func loadCacheFromDisk() -> Bool {
-        guard let data = try? Data(contentsOf: Self.cacheFileURL), data.count >= 8 else {
+        guard let data = try? Data(contentsOf: cacheFileURL), data.count >= 8 else {
             return false
         }
 
@@ -1047,13 +1218,13 @@ public final class FileIndex: @unchecked Sendable {
             var offset = 8
             let limit = rawBuf.count
             for _ in 0..<count {
-                guard offset + 19 <= limit else { break }
+                guard offset + 19 <= limit else { return false }
                 let pathLen = Int(base.loadUnaligned(fromByteOffset: offset, as: UInt16.self))
                 let flags = base.loadUnaligned(fromByteOffset: offset + 2, as: UInt8.self)
                 let size = base.loadUnaligned(fromByteOffset: offset + 3, as: Int64.self)
                 let mtime = base.loadUnaligned(fromByteOffset: offset + 11, as: TimeInterval.self)
                 offset += 19
-                guard offset + pathLen <= limit else { break }
+                guard offset + pathLen <= limit else { return false }
 
                 let pathPtr = base.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
                 let path = String(decoding: UnsafeBufferPointer(start: pathPtr, count: pathLen), as: UTF8.self)
@@ -1071,7 +1242,8 @@ public final class FileIndex: @unchecked Sendable {
                     modifiedAt: mtime
                 ))
             }
-            return true
+            // Reject truncated or trailing-garbage cache files strictly!
+            return loaded.count == count && offset == limit
         }
 
         guard ok, !loaded.isEmpty else { return false }

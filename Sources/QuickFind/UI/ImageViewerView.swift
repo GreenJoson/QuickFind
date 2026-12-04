@@ -262,7 +262,7 @@ struct ImageViewerView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(viewModel.rawImage == nil)
+            .disabled(viewModel.rawImage == nil || viewModel.isCropMode || viewModel.isLoading)
             .help("将当前图片移到废纸篓 (Delete)")
 
             Menu {
