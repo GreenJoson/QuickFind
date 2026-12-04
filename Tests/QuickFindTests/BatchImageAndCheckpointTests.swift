@@ -235,4 +235,163 @@ final class BatchImageAndCheckpointTests: XCTestCase {
         XCTAssertFalse(res2.errors.isEmpty)
         XCTAssertTrue(res2.removedPaths.isEmpty)
     }
+
+    // MARK: - 5. Codex Audit Hardening Tests (Single-pass Token, Strict Lossless/Format, APFS Overwrite, Checkpoint, App Priority, Multi-AI, L10n)
+
+    func testBatchRenameSinglePassDoesNotDoubleInterpolateFilenameTokens() {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qf-token-\(UUID().uuidString)", isDirectory: true)
+        let tricky = tmpDir.appendingPathComponent("backup_{date}_{n}.png")
+        let rows = BatchImageEngine.previewRename(
+            urls: [tricky],
+            config: BatchRenameConfig(pattern: "{name}_{n:03}", startNumber: 7)
+        )
+        XCTAssertEqual(rows.count, 1)
+        // Literal "{date}" and "{n}" inside original filename MUST stay intact!
+        XCTAssertEqual(rows[0].newName, "backup_{date}_{n}_007.png")
+    }
+
+    func testStrictKeepOriginalAndLosslessValidation() {
+        let img = makeSyntheticCGImage(width: 100, height: 100)
+
+        // Keep original must NOT silently flatten PSD into PNG/JPG
+        let psdCfg = BatchCompressConfig(outputFormat: .keepOriginal, quality: 0.80, lossless: false)
+        XCTAssertThrowsError(try BatchImageEngine.compressBestAlgorithm(cgImage: img, originalExtension: "psd", config: psdCfg))
+
+        // Lossless mode must reject JPG explicitly
+        let losslessJPG = BatchCompressConfig(outputFormat: .jpg, quality: 1.0, lossless: true)
+        XCTAssertThrowsError(try BatchImageEngine.compressBestAlgorithm(cgImage: img, originalExtension: "jpg", config: losslessJPG))
+    }
+
+    func testBatchOverwriteCaseInsensitiveSameInodePreservesOutput() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qf-apfs-case-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let img = makeSyntheticCGImage(width: 160, height: 120)
+        let jpgData = try ImageExportService.encode(cgImage: img, options: ImageExportOptions(format: .jpg, mode: .original))
+        let upperURL = tmpDir.appendingPathComponent("Photo.JPG")
+        try jpgData.write(to: upperURL)
+
+        let cfg = BatchCompressConfig(
+            resize: BatchResizeConfig(mode: .percentage, percentage: 50),
+            outputFormat: .jpg,
+            quality: 0.75,
+            lossless: false,
+            destination: .overwriteOriginal,
+            preventBloat: false
+        )
+        let summary = await BatchImageEngine.runBatchProcess(urls: [upperURL], config: cfg) { _, _, _ in }
+        XCTAssertEqual(summary.successCount, 1)
+        XCTAssertEqual(summary.failureCount, 0)
+        let outURL = try XCTUnwrap(summary.items.first?.outputURL)
+        // Must NOT have deleted the newly written file on case-insensitive APFS!
+        XCTAssertTrue(FileManager.default.fileExists(atPath: outURL.path))
+    }
+
+    func testFileIndexCheckpointPersistenceAndTruncationRejection() throws {
+        let rootDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qf-idx-root-\(UUID().uuidString)", isDirectory: true)
+        let cacheDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qf-idx-cache-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+        defer {
+            try? FileManager.default.removeItem(at: rootDir)
+            try? FileManager.default.removeItem(at: cacheDir)
+        }
+
+        try Data("hello".utf8).write(to: rootDir.appendingPathComponent("alpha_test.txt"))
+        let cfg = IndexConfig(roots: [rootDir.path], excludedNames: [], excludedSubpaths: [], includeHiddenFiles: false)
+
+        let idx1 = FileIndex(config: cfg, cacheDirectory: cacheDir)
+        let scanDone = expectation(description: "initial scan completes")
+        idx1.onStatsChanged = { stats in
+            if !stats.isIndexing && stats.count > 0 {
+                scanDone.fulfill()
+            }
+        }
+        idx1.start(autoReindexMinutes: 0)
+        wait(for: [scanDone], timeout: 5.0)
+        idx1.flushCacheSynchronously()
+
+        let binURL = cacheDir.appendingPathComponent("index_v2.bin")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: binURL.path))
+
+        // Corrupt/truncate index_v2.bin and ensure a fresh FileIndex rejects truncated data and cleanly rebuilds
+        var binData = try Data(contentsOf: binURL)
+        if binData.count > 16 {
+            binData.removeLast(5)
+            try binData.write(to: binURL)
+        }
+        let idx2 = FileIndex(config: cfg, cacheDirectory: cacheDir)
+        let rebuildDone = expectation(description: "rebuilds after corrupted cache")
+        idx2.onStatsChanged = { stats in
+            if !stats.isIndexing && stats.count > 0 {
+                rebuildDone.fulfill()
+            }
+        }
+        idx2.start(autoReindexMinutes: 0)
+        wait(for: [rebuildDone], timeout: 5.0)
+        idx2.flushCacheSynchronously()
+    }
+
+    func testApplicationLauncherPriorityAndChineseAliasMatching() throws {
+        let query = try CompiledQuery.compile(rawQuery: "antigravity", options: SearchOptions())
+        let appEntry = FileEntry(
+            path: "/Applications/Antigravity.app",
+            name: "Antigravity.app",
+            parentPath: "/Applications",
+            isDirectory: true,
+            size: 0,
+            modifiedAt: 0
+        )
+        let folderEntry = FileEntry(
+            path: "/Users/demo/Projects/orca/src/main/antigravity",
+            name: "antigravity",
+            parentPath: "/Users/demo/Projects/orca/src/main",
+            isDirectory: true,
+            size: 0,
+            modifiedAt: 0
+        )
+
+        let appMatch = try XCTUnwrap(query.match(entry: appEntry, options: SearchOptions()))
+        let folderMatch = try XCTUnwrap(query.match(entry: folderEntry, options: SearchOptions()))
+        XCTAssertGreaterThan(appMatch.0, folderMatch.0, "Applications MUST rank strictly above regular files/folders")
+
+        // Localized Chinese alias matching: "微信" matches WeChat.app
+        let cnQuery = try CompiledQuery.compile(rawQuery: "微信", options: SearchOptions())
+        let wechatApp = FileEntry(
+            path: "/Applications/WeChat.app",
+            name: "WeChat.app",
+            parentPath: "/Applications",
+            isDirectory: true,
+            size: 0,
+            modifiedAt: 0,
+            aliasName: "微信"
+        )
+        XCTAssertNotNil(cnQuery.match(entry: wechatApp, options: SearchOptions()))
+    }
+
+    func testMultiProviderAIPresetsAndLocalization() {
+        let ids = Set(AIProviderPreset.all.map(\.id))
+        XCTAssertTrue(ids.contains("groq"))
+        XCTAssertTrue(ids.contains("deepseek"))
+        XCTAssertTrue(ids.contains("siliconflow"))
+        XCTAssertTrue(ids.contains("qwen"))
+        XCTAssertTrue(ids.contains("zhipu"))
+        XCTAssertTrue(ids.contains("moonshot"))
+        XCTAssertTrue(ids.contains("volcengine"))
+        XCTAssertTrue(ids.contains("openrouter"))
+        XCTAssertTrue(ids.contains("openai"))
+        XCTAssertTrue(ids.contains("gemini"))
+        XCTAssertTrue(ids.contains("ollama"))
+        XCTAssertTrue(ids.contains("custom"))
+
+        XCTAssertEqual(L10n.translate("文件搜索", to: .en), "File Search")
+        XCTAssertEqual(L10n.translate("文件搜索", to: .zhHant), "檔案搜尋")
+        XCTAssertEqual(L10n.translate("文件搜索", to: .ja), "ファイル検索")
+        XCTAssertEqual(L10n.translate("文件搜索", to: .zhHans), "文件搜索")
+    }
 }

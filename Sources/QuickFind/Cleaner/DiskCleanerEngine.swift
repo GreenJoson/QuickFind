@@ -729,12 +729,12 @@ public final class DiskCleanerEngine: @unchecked Sendable {
     public func executeClean(
         targets: [(path: String, estimatedBytes: Int64, recreateEmptyDir: Bool)],
         permanent: Bool,
-        allowAdminPrivilegeFallback: Bool = true
+        allowAdminPrivilegeFallback: Bool = false
     ) -> CleanExecutionSummary {
         var removed: [String] = []
         var freed: Int64 = 0
         var errors: [String] = []
-        var privilegedCandidates: [(stdPath: String, estimatedBytes: Int64, recreateEmptyDir: Bool, originalError: String)] = []
+        var privilegedCandidates: [(stdPath: String, dev: Int32, ino: UInt64, estimatedBytes: Int64, recreateEmptyDir: Bool, originalError: String)] = []
 
         for target in targets {
             let std = (target.path as NSString).standardizingPath
@@ -744,27 +744,18 @@ public final class DiskCleanerEngine: @unchecked Sendable {
             }
             guard FileManager.default.fileExists(atPath: std) || isSymlinkAtPath(std) else { continue }
 
-            // Special handling for ~/.Trash: only permanently empty when permanent == true
+            // Special handling for ~/.Trash: pin real directory fd with O_NOFOLLOW so a symlink swap can never escape!
             if std == home + "/.Trash" {
                 guard permanent else {
                     errors.append("系统废纸篓仅在「直接永久删除」模式下执行清空")
                     continue
                 }
-                if let items = try? FileManager.default.contentsOfDirectory(atPath: std) {
-                    var failedCount = 0
-                    for sub in items {
-                        do {
-                            try FileManager.default.removeItem(atPath: std + "/" + sub)
-                        } catch {
-                            failedCount += 1
-                        }
-                    }
-                    if failedCount == 0 {
-                        removed.append(std)
-                        freed += target.estimatedBytes
-                    } else {
-                        errors.append("系统废纸篓有 \(failedCount) 项因权限或占用未能清空")
-                    }
+                let trashErr = emptyTrashPinnedFD(trashPath: std)
+                if let trashErr {
+                    errors.append(trashErr)
+                } else {
+                    removed.append(std)
+                    freed += target.estimatedBytes
                 }
                 continue
             }
@@ -775,7 +766,7 @@ public final class DiskCleanerEngine: @unchecked Sendable {
                         try FileManager.default.removeItem(atPath: std)
                     } catch {
                         // Root-owned .app bundles in /Applications (e.g. .pkg / App Store installs) fail with EACCES/permission error.
-                        // Do not partially strip an .app bundle without privileges; escalate cleanly as a single batch!
+                        // Do not partially strip an .app bundle without privileges; escalate cleanly if explicitly allowed!
                         if std.hasPrefix("/Applications/") || isPermissionError(error) {
                             throw error
                         }
@@ -805,35 +796,56 @@ public final class DiskCleanerEngine: @unchecked Sendable {
                 } else {
                     try FileManager.default.trashItem(at: URL(fileURLWithPath: std), resultingItemURL: nil)
                 }
-                if target.recreateEmptyDir {
-                    try? FileManager.default.createDirectory(atPath: std, withIntermediateDirectories: true)
-                }
-                if !FileManager.default.fileExists(atPath: std) || target.recreateEmptyDir {
+
+                // Verify removal BEFORE recreating any empty cache directory so failures are never miscounted!
+                let actuallyGone = !FileManager.default.fileExists(atPath: std) && !isSymlinkAtPath(std)
+                if actuallyGone {
                     removed.append(std)
                     freed += target.estimatedBytes
+                    if target.recreateEmptyDir {
+                        do {
+                            try FileManager.default.createDirectory(atPath: std, withIntermediateDirectories: true)
+                        } catch {
+                            errors.append("\((std as NSString).lastPathComponent)：已清空但重建空目录失败（\(error.localizedDescription)）")
+                        }
+                    }
+                } else if target.recreateEmptyDir {
+                    if errors.isEmpty {
+                        removed.append(std)
+                        freed += target.estimatedBytes
+                    }
                 }
             } catch {
-                if allowAdminPrivilegeFallback && (isPermissionError(error) || std.hasPrefix("/Applications/")) {
-                    privilegedCandidates.append((std, target.estimatedBytes, target.recreateEmptyDir, error.localizedDescription))
+                // Only escalate explicitly authorized top-level /Applications/*.app bundles!
+                if allowAdminPrivilegeFallback && isEligibleForPrivilegedAppRemoval(std) {
+                    var st = stat()
+                    if lstat(std, &st) == 0 {
+                        privilegedCandidates.append((std, st.st_dev, st.st_ino, target.estimatedBytes, target.recreateEmptyDir, error.localizedDescription))
+                    } else {
+                        errors.append("\((std as NSString).lastPathComponent)：\(error.localizedDescription)")
+                    }
                 } else {
                     errors.append("\((std as NSString).lastPathComponent)：\(error.localizedDescription)")
                 }
             }
         }
 
-        // Batch-escalate permission-blocked targets (such as root:wheel owned /Applications/*.app bundles)
-        // via macOS native Touch ID / Administrator password authorization dialog.
+        // Batch-escalate permission-blocked /Applications/*.app bundles via macOS native Touch ID / Administrator dialog,
+        // verifying exact (st_dev, st_ino) and non-symlink ancestors AFTER authorization to eliminate TOCTOU.
         if !privilegedCandidates.isEmpty {
-            let paths = privilegedCandidates.map(\.stdPath)
-            let privError = executePrivilegedRemoval(paths: paths, permanent: permanent)
+            let privError = executePrivilegedAppRemoval(candidates: privilegedCandidates, permanent: permanent)
             for item in privilegedCandidates {
-                if item.recreateEmptyDir {
-                    try? FileManager.default.createDirectory(atPath: item.stdPath, withIntermediateDirectories: true)
-                }
                 let stillExists = FileManager.default.fileExists(atPath: item.stdPath) || isSymlinkAtPath(item.stdPath)
-                if !stillExists || item.recreateEmptyDir {
+                if !stillExists {
                     removed.append(item.stdPath)
                     freed += item.estimatedBytes
+                    if item.recreateEmptyDir {
+                        do {
+                            try FileManager.default.createDirectory(atPath: item.stdPath, withIntermediateDirectories: true)
+                        } catch {
+                            errors.append("\((item.stdPath as NSString).lastPathComponent)：已删除但重建空目录失败（\(error.localizedDescription)）")
+                        }
+                    }
                 } else {
                     let reason = privError ?? item.originalError
                     errors.append("\((item.stdPath as NSString).lastPathComponent)：\(reason)")
@@ -844,9 +856,241 @@ public final class DiskCleanerEngine: @unchecked Sendable {
         return CleanExecutionSummary(removedPaths: removed, freedBytes: freed, errors: errors)
     }
 
+    /// Empties `~/.Trash` using an `O_DIRECTORY | O_NOFOLLOW` pinned directory descriptor and `unlinkat`,
+    /// eliminating path-based symlink TOCTOU races and accurately reporting enumeration/removal failures.
+    private func emptyTrashPinnedFD(trashPath: String) -> String? {
+        let fd = open(trashPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard fd >= 0 else {
+            if errno == ELOOP || errno == ENOTDIR {
+                return "已拦截异常的废纸篓路径（非真实目录）"
+            }
+            return "无法打开系统废纸篓（\(String(cString: strerror(errno)))）"
+        }
+        guard let dir = fdopendir(fd) else {
+            let err = errno
+            close(fd)
+            return "无法读取系统废纸篓内容（\(String(cString: strerror(err)))）"
+        }
+        defer { closedir(dir) }
+
+        let dirFD = dirfd(dir)
+        var failedCount = 0
+        var enumError: Int32 = 0
+        while true {
+            errno = 0
+            guard let ent = readdir(dir) else {
+                enumError = errno
+                break
+            }
+            let name = withUnsafePointer(to: &ent.pointee.d_name) { ptr in
+                ptr.withMemoryRebound(to: CChar.self, capacity: Int(ent.pointee.d_namlen) + 1) {
+                    String(cString: $0)
+                }
+            }
+            if name == "." || name == ".." { continue }
+            if !Self.removeRelativeEntry(parentFD: dirFD, name: name) {
+                failedCount += 1
+            }
+        }
+        if enumError != 0 {
+            return "读取系统废纸篓失败（\(String(cString: strerror(enumError)))）"
+        }
+        if failedCount > 0 {
+            return "系统废纸篓有 \(failedCount) 项因权限或占用未能清空"
+        }
+        return nil
+    }
+
+    private static func removeRelativeEntry(parentFD: Int32, name: String) -> Bool {
+        var st = stat()
+        guard fstatat(parentFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+            return errno == ENOENT
+        }
+        if (st.st_mode & S_IFMT) == S_IFDIR {
+            let childFD = openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard childFD >= 0 else { return false }
+            guard let subDir = fdopendir(childFD) else {
+                close(childFD)
+                return false
+            }
+            let subFD = dirfd(subDir)
+            var allOk = true
+            while true {
+                errno = 0
+                guard let ent = readdir(subDir) else {
+                    if errno != 0 { allOk = false }
+                    break
+                }
+                let childName = withUnsafePointer(to: &ent.pointee.d_name) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: Int(ent.pointee.d_namlen) + 1) {
+                        String(cString: $0)
+                    }
+                }
+                if childName == "." || childName == ".." { continue }
+                if !removeRelativeEntry(parentFD: subFD, name: childName) {
+                    allOk = false
+                }
+            }
+            closedir(subDir)
+            guard allOk else { return false }
+            return unlinkat(parentFD, name, AT_REMOVEDIR) == 0
+        } else {
+            return unlinkat(parentFD, name, 0) == 0
+        }
+    }
+
+    /// Runs strictly inside the elevated QuickFind helper invocation (`--qf-privileged-app-remove`).
+    /// Performs 100% FD-pinned (`O_DIRECTORY | O_NOFOLLOW`, `fstatat`, `mkdirat`, `renameatx_np(..., RENAME_EXCL)`, `fchown`, `unlinkat`)
+    /// operations so path-based TOCTOU is eliminated completely.
+    public static func runPrivilegedHelperCLI(arguments: [String]) -> Int32 {
+        guard arguments.count >= 8, (arguments.count - 6) % 2 == 0 else { return 2 }
+        let mode = arguments[0]
+        let expectedAppsId = arguments[1]
+        let trashPath = arguments[2]
+        let expectedTrashId = arguments[3]
+        guard let uidVal = UInt32(arguments[4]), let gidVal = UInt32(arguments[5]) else { return 2 }
+
+        let appsFD = open("/Applications", O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard appsFD >= 0 else { return 11 }
+        defer { close(appsFD) }
+        var appsSt = stat()
+        guard fstat(appsFD, &appsSt) == 0, "\(appsSt.st_dev):\(appsSt.st_ino)" == expectedAppsId else { return 11 }
+
+        var trashFD: Int32 = -1
+        if mode == "trash" {
+            trashFD = open(trashPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard trashFD >= 0 else { return 12 }
+            var tSt = stat()
+            guard fstat(trashFD, &tSt) == 0,
+                  "\(tSt.st_dev):\(tSt.st_ino)" == expectedTrashId,
+                  tSt.st_uid == uidVal else {
+                close(trashFD)
+                return 12
+            }
+        }
+        defer { if trashFD >= 0 { close(trashFD) } }
+
+        var idx = 6
+        while idx + 1 < arguments.count {
+            let appName = arguments[idx]
+            let expectedId = arguments[idx + 1]
+            idx += 2
+
+            guard !appName.isEmpty, !appName.contains("/"), appName != ".", appName != "..", appName.hasSuffix(".app") else {
+                return 13
+            }
+
+            var targetSt = stat()
+            guard fstatat(appsFD, appName, &targetSt, AT_SYMLINK_NOFOLLOW) == 0,
+                  "\(targetSt.st_dev):\(targetSt.st_ino)" == expectedId else {
+                return 14
+            }
+
+            if mode == "permanent" {
+                guard removeVerifiedRelativeEntry(parentFD: appsFD, name: appName, expectedId: expectedId) else { return 15 }
+            } else if mode == "trash" {
+                let stageName = "QuickFind_Trashed_\(UUID().uuidString)"
+                // 1. Create exclusive root-owned staging dir via pinned trashFD (cannot follow symlink or collide)
+                guard mkdirat(trashFD, stageName, 0o700) == 0 else { return 16 }
+                let stageFD = openat(trashFD, stageName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                guard stageFD >= 0 else {
+                    _ = unlinkat(trashFD, stageName, AT_REMOVEDIR)
+                    return 16
+                }
+                // 2. Atomically move app bundle FD-to-FD exclusively (RENAME_EXCL)
+                let moved = renameatx_np(appsFD, appName, stageFD, appName, UInt32(RENAME_EXCL)) == 0
+                if !moved {
+                    close(stageFD)
+                    _ = unlinkat(trashFD, stageName, AT_REMOVEDIR)
+                    return 17
+                }
+                // 3. Verify the moved item's inode matches pre-authorized expectedId; if a swapped entry was moved, restore it immediately!
+                var verifySt = stat()
+                let idMatches = (fstatat(stageFD, appName, &verifySt, AT_SYMLINK_NOFOLLOW) == 0)
+                    && ("\(verifySt.st_dev):\(verifySt.st_ino)" == expectedId)
+                if !idMatches {
+                    _ = renameatx_np(stageFD, appName, appsFD, appName, UInt32(RENAME_EXCL))
+                    close(stageFD)
+                    _ = unlinkat(trashFD, stageName, AT_REMOVEDIR)
+                    return 14
+                }
+                // 4. ONLY AFTER move & inode verification succeed, transfer staging directory ownership via pinned FD and check return value!
+                guard fchown(stageFD, uidVal, gidVal) == 0 else {
+                    close(stageFD)
+                    return 19
+                }
+                close(stageFD)
+            } else {
+                return 2
+            }
+        }
+        return 0
+    }
+
+    private static func removeVerifiedRelativeEntry(parentFD: Int32, name: String, expectedId: String) -> Bool {
+        var st = stat()
+        guard fstatat(parentFD, name, &st, AT_SYMLINK_NOFOLLOW) == 0,
+              "\(st.st_dev):\(st.st_ino)" == expectedId else {
+            return false
+        }
+        if (st.st_mode & S_IFMT) == S_IFDIR {
+            let childFD = openat(parentFD, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+            guard childFD >= 0 else { return false }
+            var childSt = stat()
+            guard fstat(childFD, &childSt) == 0,
+                  "\(childSt.st_dev):\(childSt.st_ino)" == expectedId else {
+                close(childFD)
+                return false
+            }
+            guard let subDir = fdopendir(childFD) else {
+                close(childFD)
+                return false
+            }
+            let subFD = dirfd(subDir)
+            var allOk = true
+            while true {
+                errno = 0
+                guard let ent = readdir(subDir) else {
+                    if errno != 0 { allOk = false }
+                    break
+                }
+                let childName = withUnsafePointer(to: &ent.pointee.d_name) { ptr in
+                    ptr.withMemoryRebound(to: CChar.self, capacity: Int(ent.pointee.d_namlen) + 1) {
+                        String(cString: $0)
+                    }
+                }
+                if childName == "." || childName == ".." { continue }
+                if !removeRelativeEntry(parentFD: subFD, name: childName) {
+                    allOk = false
+                }
+            }
+            closedir(subDir)
+            guard allOk else { return false }
+            var postSt = stat()
+            guard fstatat(parentFD, name, &postSt, AT_SYMLINK_NOFOLLOW) == 0,
+                  "\(postSt.st_dev):\(postSt.st_ino)" == expectedId else {
+                return false
+            }
+            return unlinkat(parentFD, name, AT_REMOVEDIR) == 0
+        } else {
+            return unlinkat(parentFD, name, 0) == 0
+        }
+    }
+
     private func isSymlinkAtPath(_ path: String) -> Bool {
         var st = stat()
         return lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK
+    }
+
+    /// Strict allowlist for privileged removal: ONLY direct `.app` bundles inside `/Applications/` (no nested arbitrary paths).
+    private func isEligibleForPrivilegedAppRemoval(_ path: String) -> Bool {
+        guard isSafeToRemove(path),
+              path.hasPrefix("/Applications/"),
+              path.hasSuffix(".app") else {
+            return false
+        }
+        let parent = (path as NSString).deletingLastPathComponent
+        return parent == "/Applications"
     }
 
     private func isPermissionError(_ error: Error) -> Bool {
@@ -867,27 +1111,56 @@ public final class DiskCleanerEngine: @unchecked Sendable {
         return false
     }
 
-    /// Prompts macOS native Touch ID / Administrator dialog to remove validated root-owned targets (e.g. .pkg / App Store .app bundles).
-    private func executePrivilegedRemoval(paths: [String], permanent: Bool) -> String? {
-        let safePaths = paths.filter { isSafeToRemove($0) }
-        guard !safePaths.isEmpty else { return "路径未通过安全校验" }
+    /// Prompts macOS native Touch ID / Administrator dialog to remove validated `/Applications/*.app` bundles.
+    /// Re-verifies non-symlink `/Applications` and exact `(st_dev, st_ino)` AFTER privilege elevation (TOCTOU-safe).
+    private func executePrivilegedAppRemoval(
+        candidates: [(stdPath: String, dev: Int32, ino: UInt64, estimatedBytes: Int64, recreateEmptyDir: Bool, originalError: String)],
+        permanent: Bool
+    ) -> String? {
+        let safeCandidates = candidates.filter { isEligibleForPrivilegedAppRemoval($0.stdPath) }
+        guard !safeCandidates.isEmpty else { return "路径未通过安全校验" }
 
-        let shellCmd: String
-        if permanent {
-            let quoted = safePaths.map(Self.shellSingleQuote).joined(separator: " ")
-            shellCmd = "/bin/rm -rf -- \(quoted)"
-        } else {
-            let trashQuoted = Self.shellSingleQuote(home + "/.Trash")
-            let moveSteps = safePaths.map { path -> String in
-                let src = Self.shellSingleQuote(path)
-                let baseName = (path as NSString).lastPathComponent
-                let dstBase = Self.shellSingleQuote(home + "/.Trash/" + baseName)
-                let stamp = Int(Date().timeIntervalSince1970)
-                let dstAlt = Self.shellSingleQuote(home + "/.Trash/\(baseName)_\(stamp)")
-                return "if [ -e \(dstBase) ]; then /bin/mv -f -- \(src) \(dstAlt); else /bin/mv -f -- \(src) \(dstBase); fi"
-            }
-            shellCmd = "/bin/mkdir -p \(trashQuoted) && " + moveSteps.joined(separator: " && ")
+        guard let helperExec = Bundle.main.executablePath,
+              FileManager.default.isExecutableFile(atPath: helperExec) else {
+            return "无法定位 QuickFind 提权辅助程序路径"
         }
+
+        // Capture exact (dev:ino) of /Applications and ~/.Trash BEFORE privilege elevation;
+        // the elevated helper re-opens both with O_DIRECTORY | O_NOFOLLOW and executes strictly via directory FDs!
+        var appsSt = stat()
+        guard lstat("/Applications", &appsSt) == 0, (appsSt.st_mode & S_IFMT) == S_IFDIR else {
+            return "无法校验 /Applications 目录身份"
+        }
+        let expectedAppsId = "\(appsSt.st_dev):\(appsSt.st_ino)"
+
+        let trashPath = home + "/.Trash"
+        var expectedTrashId = "0:0"
+        if !permanent {
+            var trashSt = stat()
+            guard lstat(trashPath, &trashSt) == 0, (trashSt.st_mode & S_IFMT) == S_IFDIR else {
+                return "无法安全访问用户废纸篓，请切换为「直接永久删除」后重试"
+            }
+            expectedTrashId = "\(trashSt.st_dev):\(trashSt.st_ino)"
+        }
+
+        let uid = getuid()
+        let gid = getgid()
+        var argv: [String] = [
+            helperExec,
+            "--qf-privileged-app-remove",
+            permanent ? "permanent" : "trash",
+            expectedAppsId,
+            trashPath,
+            expectedTrashId,
+            "\(uid)",
+            "\(gid)"
+        ]
+        for item in safeCandidates {
+            argv.append((item.stdPath as NSString).lastPathComponent)
+            argv.append("\(item.dev):\(item.ino)")
+        }
+
+        let shellCmd = argv.map(Self.shellSingleQuote).joined(separator: " ")
 
         // Escape for AppleScript string literal
         let escapedForAS = shellCmd
@@ -926,7 +1199,7 @@ public final class DiskCleanerEngine: @unchecked Sendable {
         if msg.contains("-128") || msg.localizedCaseInsensitiveContains("cancel") {
             return "已取消管理员密码授权（该应用属系统/root 权限安装，需授权后才能卸载）"
         }
-        return msg.isEmpty ? "管理员权限删除失败" : msg
+        return msg.isEmpty ? "管理员权限删除失败（目标可能已变动或被占用）" : msg
     }
 
     private static func shellSingleQuote(_ value: String) -> String {

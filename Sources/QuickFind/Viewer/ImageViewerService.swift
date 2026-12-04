@@ -279,21 +279,28 @@ public enum ImageViewerService {
     }
 
     /// Resizes a CGImage to exact pixel dimensions (supports both aspect-locked and non-proportional custom dimensions).
+    /// Preserves 16-bit channel precision when the source image exceeds 8 bits per component.
     public static func resizeImageExact(_ image: CGImage, targetWidth: Int, targetHeight: Int) -> CGImage? {
         let outW = max(1, targetWidth)
         let outH = max(1, targetHeight)
         if outW == image.width && outH == image.height {
             return image
         }
-        let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
+        let preserve16Bit = image.bitsPerComponent > 8
+        let bpc = preserve16Bit ? 16 : 8
+        let cs = (preserve16Bit ? (image.colorSpace ?? CGColorSpace(name: CGColorSpace.extendedSRGB)) : CGColorSpace(name: CGColorSpace.sRGB))
+            ?? CGColorSpaceCreateDeviceRGB()
+        let bitmapInfo: UInt32 = preserve16Bit
+            ? (CGImageAlphaInfo.premultipliedLast.rawValue | CGBitmapInfo.byteOrder16Little.rawValue)
+            : CGImageAlphaInfo.premultipliedLast.rawValue
         guard let ctx = CGContext(
             data: nil,
             width: outW,
             height: outH,
-            bitsPerComponent: 8,
+            bitsPerComponent: bpc,
             bytesPerRow: 0,
             space: cs,
-            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+            bitmapInfo: bitmapInfo
         ) else {
             return nil
         }

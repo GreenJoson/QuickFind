@@ -5,12 +5,14 @@ public struct FileEntry: Identifiable, Hashable, Sendable {
     public let name: String
     public let lowerName: String
     public let lowerPath: String
+    public let lowerAlias: String
     public let parentPath: String
     public let isDirectory: Bool
     public let size: Int64
     public let modifiedAt: TimeInterval
 
     public var id: String { path }
+    public var isApplication: Bool { isDirectory && lowerName.hasSuffix(".app") }
 
     public init(
         path: String,
@@ -18,13 +20,19 @@ public struct FileEntry: Identifiable, Hashable, Sendable {
         parentPath: String,
         isDirectory: Bool,
         size: Int64,
-        modifiedAt: TimeInterval
+        modifiedAt: TimeInterval,
+        aliasName: String? = nil
     ) {
         self.path = path
         let normalizedName = Self.normalizeConfusableHyphens(name.precomposedStringWithCanonicalMapping)
         self.name = name.precomposedStringWithCanonicalMapping
         self.lowerName = normalizedName.lowercased()
         self.lowerPath = Self.normalizeConfusableHyphens(path.precomposedStringWithCanonicalMapping).lowercased()
+        if let alias = aliasName?.precomposedStringWithCanonicalMapping, !alias.isEmpty {
+            self.lowerAlias = Self.normalizeConfusableHyphens(alias).lowercased()
+        } else {
+            self.lowerAlias = ""
+        }
         self.parentPath = parentPath
         self.isDirectory = isDirectory
         self.size = size
@@ -77,6 +85,7 @@ public struct FileEntry: Identifiable, Hashable, Sendable {
     }
 
     public var formattedSize: String {
+        if isApplication { return "应用程序" }
         if isDirectory { return "文件夹" }
         return ByteCountFormatter.string(fromByteCount: size, countStyle: .file)
     }

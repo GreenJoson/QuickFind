@@ -232,14 +232,14 @@ struct MainWorkspaceView: View {
                     .padding(.vertical, 10)
 
                 VStack(spacing: 5) {
-                    Text("快捷操作")
+                    Text(L10n.t("快捷操作"))
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(.tertiary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .padding(.horizontal, 6)
 
                     quickSidebarAction(
-                        title: "局部截图",
+                        title: L10n.t("局部截图"),
                         shortcut: "⌥A",
                         icon: "crop",
                         tint: .blue
@@ -248,7 +248,7 @@ struct MainWorkspaceView: View {
                     }
 
                     quickSidebarAction(
-                        title: "全屏截图",
+                        title: L10n.t("全屏截图"),
                         shortcut: "⌥⇧A",
                         icon: "macwindow",
                         tint: .purple
@@ -257,25 +257,13 @@ struct MainWorkspaceView: View {
                     }
 
                     quickSidebarAction(
-                        title: recorderViewModel.isRecording ? "停止录屏" : "桌面录屏",
+                        title: recorderViewModel.isRecording ? L10n.t("停止录屏") : L10n.t("桌面录屏"),
                         shortcut: "⌥R",
                         icon: recorderViewModel.isRecording ? "stop.circle.fill" : "record.circle",
                         tint: .red
                     ) {
                         recorderViewModel.toggleRecording()
                     }
-
-                    Toggle(isOn: $settings.captureHideMainWindow) {
-                        Text("截图时隐藏自身")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.secondary)
-                    }
-                    .toggleStyle(.checkbox)
-                    .controlSize(.small)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.horizontal, 6)
-                    .padding(.top, 2)
-                    .help("关闭时（默认）可直接截取 QuickFind 自身窗口；开启时截图前会自动退到后台")
                 }
                 .padding(.horizontal, 10)
             }

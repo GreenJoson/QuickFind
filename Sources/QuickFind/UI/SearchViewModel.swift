@@ -177,10 +177,13 @@ public final class SearchViewModel: ObservableObject {
                           self.translationGeneration == gen,
                           self.isEffectivelyTranslating,
                           self.translationInputText == payload else { return }
-                    var updated = self.translationResults.filter { $0.engine != result.engine }
+                    var updated = self.translationResults.filter { $0.id != result.id }
                     updated.append(result)
                     updated.sort { lhs, rhs in
-                        (order.firstIndex(of: lhs.engine) ?? 99) < (order.firstIndex(of: rhs.engine) ?? 99)
+                        let lOrd = order.firstIndex(of: lhs.engine) ?? 99
+                        let rOrd = order.firstIndex(of: rhs.engine) ?? 99
+                        if lOrd != rOrd { return lOrd < rOrd }
+                        return lhs.displayTitle < rhs.displayTitle
                     }
                     self.translationResults = updated
                 }
@@ -196,7 +199,7 @@ public final class SearchViewModel: ObservableObject {
         guard !result.text.isEmpty else { return }
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(result.text, forType: .string)
-        showToast("已复制 \(result.engine.rawValue) 译文")
+        showToast("已复制 \(result.displayTitle) 译文")
     }
 
     public func copyTranslationAt(index: Int) {

@@ -546,7 +546,7 @@ private struct TranslationResultCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
-                Text(result.engine.rawValue)
+                Text(result.displayTitle)
                     .font(.system(size: 11, weight: .semibold))
                     .padding(.horizontal, 7)
                     .padding(.vertical, 2)
@@ -643,10 +643,22 @@ private struct ResultRowView: View {
                 .frame(width: 24, height: 24)
 
             VStack(alignment: .leading, spacing: 1) {
-                highlightedName
-                    .font(.system(size: 13.5, weight: .medium))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                HStack(spacing: 6) {
+                    highlightedName
+                        .font(.system(size: 13.5, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+
+                    if match.entry.isApplication {
+                        Text("应用")
+                            .font(.system(size: 9.5, weight: .semibold))
+                            .padding(.horizontal, 5)
+                            .padding(.vertical, 1)
+                            .background(isSelected ? Color.white.opacity(0.24) : Color.indigo.opacity(0.16))
+                            .foregroundStyle(isSelected ? Color.white : Color.indigo)
+                            .clipShape(RoundedRectangle(cornerRadius: 4, style: .continuous))
+                    }
+                }
 
                 Text(match.entry.displayParent(homePath: homePath))
                     .font(.system(size: 11))

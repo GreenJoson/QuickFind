@@ -280,11 +280,13 @@ public final class AppSettings: ObservableObject {
         static let deepseekApiKey = "qf.tr.deepseekApiKey"
         static let deepseekBaseURL = "qf.tr.deepseekBaseURL"
         static let deepseekModel = "qf.tr.deepseekModel"
+        static let aiProvidersJSON = "qf.tr.aiProvidersJSON"
         static let enableGoogle = "qf.tr.enableGoogle"
         static let enableYoudao = "qf.tr.enableYoudao"
         static let enableMyMemory = "qf.tr.enableMyMemory"
         static let enableSystemDict = "qf.tr.enableSystemDict"
         static let defaultsVersion = "qf.defaultsVersion"
+        static let appLanguage = "qf.ui.appLanguage"
         static let sidebarCollapsed = "qf.ui.sidebarCollapsed"
         static let regionCaptureHotkeyPresetId = "qf.cap.regionHotkeyPresetId"
         static let fullCaptureHotkeyPresetId = "qf.cap.fullHotkeyPresetId"
@@ -410,8 +412,17 @@ public final class AppSettings: ObservableObject {
     }
 
     @Published public var deepseekApiKey: String {
-        didSet { defaults.set(deepseekApiKey, forKey: Keys.deepseekApiKey) }
+        didSet {
+            // Never write API keys to plaintext UserDefaults; persist strictly in macOS Keychain!
+            if !AIKeychainStore.saveKey(deepseekApiKey, for: "deepseek") {
+                keychainSaveError = "无法将 DeepSeek API Key 写入系统钥匙串，请检查钥匙串权限"
+            } else {
+                defaults.removeObject(forKey: Keys.deepseekApiKey)
+            }
+        }
     }
+
+    @Published public var keychainSaveError: String?
 
     @Published public var deepseekBaseURL: String {
         didSet { defaults.set(deepseekBaseURL, forKey: Keys.deepseekBaseURL) }
@@ -419,6 +430,29 @@ public final class AppSettings: ObservableObject {
 
     @Published public var deepseekModel: String {
         didSet { defaults.set(deepseekModel, forKey: Keys.deepseekModel) }
+    }
+
+    @Published public var aiProviders: [AIProviderProfile] {
+        didSet {
+            // Store API keys exclusively in macOS Keychain; strip keys ONLY when Keychain persistence succeeds
+            // so a transient Keychain failure never drops a user's key silently!
+            var sanitized: [AIProviderProfile] = []
+            sanitized.reserveCapacity(aiProviders.count)
+            var failedNames: [String] = []
+            for p in aiProviders {
+                var copy = p
+                if AIKeychainStore.saveKey(p.apiKey, for: p.id) {
+                    copy.apiKey = ""
+                } else {
+                    failedNames.append(p.name)
+                }
+                sanitized.append(copy)
+            }
+            keychainSaveError = failedNames.isEmpty ? nil : "以下厂商的 API Key 写入系统钥匙串失败：\(failedNames.joined(separator: "、"))"
+            if let data = try? JSONEncoder().encode(sanitized) {
+                defaults.set(data, forKey: Keys.aiProvidersJSON)
+            }
+        }
     }
 
     @Published public var enableGoogle: Bool {
@@ -438,6 +472,10 @@ public final class AppSettings: ObservableObject {
     }
 
     // MARK: - Sidebar, Capture & Screen Recording Settings
+
+    @Published public var appLanguage: AppLanguage {
+        didSet { defaults.set(appLanguage.rawValue, forKey: Keys.appLanguage) }
+    }
 
     @Published public var sidebarCollapsed: Bool {
         didSet { defaults.set(sidebarCollapsed, forKey: Keys.sidebarCollapsed) }
@@ -577,8 +615,10 @@ public final class AppSettings: ObservableObject {
             defaults.set(3, forKey: Keys.defaultsVersion)
         }
         if savedVersion < 4 {
-            // Default to keeping QuickFind visible on screenshot so users can freely capture QuickFind itself or any other window
-            defaults.set(false, forKey: Keys.captureHideMainWindow)
+            // Only apply the new non-hiding default when the user has not explicitly configured it
+            if defaults.object(forKey: Keys.captureHideMainWindow) == nil {
+                defaults.set(false, forKey: Keys.captureHideMainWindow)
+            }
             defaults.set(4, forKey: Keys.defaultsVersion)
         }
 
@@ -597,16 +637,32 @@ public final class AppSettings: ObservableObject {
             self.autoReindexMinutes = 30
         }
 
-        self.enableDeepSeek = defaults.object(forKey: Keys.enableDeepSeek) as? Bool ?? true
-        self.deepseekApiKey = defaults.string(forKey: Keys.deepseekApiKey) ?? ""
-        self.deepseekBaseURL = defaults.string(forKey: Keys.deepseekBaseURL) ?? "https://api.deepseek.com"
-        self.deepseekModel = defaults.string(forKey: Keys.deepseekModel) ?? "deepseek-chat"
+        let initEnableDeepSeek = defaults.object(forKey: Keys.enableDeepSeek) as? Bool ?? true
+        let initLegacyDeepSeekKey = defaults.string(forKey: Keys.deepseekApiKey) ?? ""
+        let hasExplicitLegacyBaseURL = defaults.object(forKey: Keys.deepseekBaseURL) != nil
+        let initDeepSeekBaseURL = defaults.string(forKey: Keys.deepseekBaseURL) ?? "https://api.deepseek.com"
+        let initDeepSeekModel = defaults.string(forKey: Keys.deepseekModel) ?? "deepseek-chat"
+        let migrationResult = Self.loadOrMigrateAIProviders(
+            defaults: defaults,
+            legacyEnableDeepSeek: initEnableDeepSeek,
+            legacyKey: initLegacyDeepSeekKey,
+            hasExplicitLegacyBaseURL: hasExplicitLegacyBaseURL,
+            legacyBaseURL: initDeepSeekBaseURL,
+            legacyModel: initDeepSeekModel
+        )
+        self.enableDeepSeek = initEnableDeepSeek
+        self.deepseekApiKey = migrationResult.providers.first(where: { $0.id == "deepseek" })?.apiKey ?? initLegacyDeepSeekKey
+        self.keychainSaveError = migrationResult.error
+        self.deepseekBaseURL = initDeepSeekBaseURL
+        self.deepseekModel = initDeepSeekModel
+        self.aiProviders = migrationResult.providers
         self.enableGoogle = defaults.object(forKey: Keys.enableGoogle) as? Bool ?? true
         self.enableYoudao = defaults.object(forKey: Keys.enableYoudao) as? Bool ?? true
         self.enableMyMemory = defaults.object(forKey: Keys.enableMyMemory) as? Bool ?? true
         self.enableSystemDict = defaults.object(forKey: Keys.enableSystemDict) as? Bool ?? true
 
         let defaultCaptureDir = (home as NSString).appendingPathComponent("Pictures/QuickFind")
+        self.appLanguage = AppLanguage(rawValue: defaults.string(forKey: Keys.appLanguage) ?? "") ?? .system
         self.sidebarCollapsed = defaults.object(forKey: Keys.sidebarCollapsed) as? Bool ?? false
         self.regionCaptureHotkeyPresetId = defaults.string(forKey: Keys.regionCaptureHotkeyPresetId) ?? HotkeyPreset.optionA.id
         self.fullCaptureHotkeyPresetId = defaults.string(forKey: Keys.fullCaptureHotkeyPresetId) ?? HotkeyPreset.optionShiftA.id
@@ -640,12 +696,94 @@ public final class AppSettings: ObservableObject {
         return url
     }
 
+    private static func loadOrMigrateAIProviders(
+        defaults: UserDefaults,
+        legacyEnableDeepSeek: Bool,
+        legacyKey: String,
+        hasExplicitLegacyBaseURL: Bool,
+        legacyBaseURL: String,
+        legacyModel: String
+    ) -> (providers: [AIProviderProfile], error: String?) {
+        let defaultsList = AIProviderProfile.defaultProfiles()
+        var merged: [AIProviderProfile] = []
+        var jsonToResave: [AIProviderProfile] = []
+        var anyJsonChanged = false
+        var failedNames: [String] = []
+
+        if let raw = defaults.data(forKey: Keys.aiProvidersJSON),
+           let saved = try? JSONDecoder().decode([AIProviderProfile].self, from: raw),
+           !saved.isEmpty {
+            let savedById = Dictionary(uniqueKeysWithValues: saved.map { ($0.id, $0) })
+            for preset in defaultsList {
+                var item = savedById[preset.id] ?? preset
+                var persistCopy = item
+                let plain = item.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !plain.isEmpty {
+                    // Scrub THIS provider's plaintext key ONLY if Keychain save succeeded for THIS provider!
+                    if AIKeychainStore.saveKey(plain, for: item.id) {
+                        persistCopy.apiKey = ""
+                        anyJsonChanged = true
+                    } else {
+                        failedNames.append(item.name)
+                    }
+                } else if let kcKey = AIKeychainStore.loadKey(for: item.id) {
+                    item.apiKey = kcKey
+                    persistCopy.apiKey = ""
+                }
+                merged.append(item)
+                jsonToResave.append(persistCopy)
+            }
+        } else {
+            for profile in defaultsList {
+                var item = profile
+                var persistCopy = profile
+                if item.id == "deepseek" {
+                    item.enabled = legacyEnableDeepSeek
+                    persistCopy.enabled = legacyEnableDeepSeek
+                    // Preserve explicit empty legacy Base URL so request-time empty-URL validation still catches it!
+                    if hasExplicitLegacyBaseURL {
+                        item.baseURL = legacyBaseURL
+                        persistCopy.baseURL = legacyBaseURL
+                    }
+                    if !legacyModel.isEmpty {
+                        item.model = legacyModel
+                        persistCopy.model = legacyModel
+                    }
+                    let trimmedLegacy = legacyKey.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmedLegacy.isEmpty {
+                        item.apiKey = trimmedLegacy
+                        if AIKeychainStore.saveKey(trimmedLegacy, for: "deepseek") {
+                            defaults.removeObject(forKey: Keys.deepseekApiKey)
+                            persistCopy.apiKey = ""
+                            anyJsonChanged = true
+                        } else {
+                            persistCopy.apiKey = trimmedLegacy
+                            failedNames.append(item.name)
+                        }
+                    }
+                }
+                if item.apiKey.isEmpty, let kcKey = AIKeychainStore.loadKey(for: item.id) {
+                    item.apiKey = kcKey
+                }
+                merged.append(item)
+                jsonToResave.append(persistCopy)
+            }
+        }
+
+        if anyJsonChanged, let data = try? JSONEncoder().encode(jsonToResave) {
+            defaults.set(data, forKey: Keys.aiProvidersJSON)
+        }
+        let errMsg = failedNames.isEmpty ? nil : "启动迁移以下厂商 API Key 到系统钥匙串失败：\(failedNames.joined(separator: "、"))"
+        return (merged, errMsg)
+    }
+
     public func snapshotTranslationConfig() -> TranslationConfig {
         TranslationConfig(
             enableDeepSeek: enableDeepSeek,
             deepseekApiKey: deepseekApiKey,
             deepseekBaseURL: deepseekBaseURL,
             deepseekModel: deepseekModel,
+            aiProviders: aiProviders,
             enableGoogle: enableGoogle,
             enableYoudao: enableYoudao,
             enableMyMemory: enableMyMemory,

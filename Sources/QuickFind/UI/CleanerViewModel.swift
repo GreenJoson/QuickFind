@@ -261,7 +261,11 @@ public final class CleanerViewModel: ObservableObject {
                 }
             }
 
-            let summary = DiskCleanerEngine.shared.executeClean(targets: targets, permanent: perm)
+            let summary = DiskCleanerEngine.shared.executeClean(
+                targets: targets,
+                permanent: perm,
+                allowAdminPrivilegeFallback: !keepAppBundle
+            )
 
             let appBundleStillExists = !keepAppBundle && FileManager.default.fileExists(atPath: app.appPath)
             // Re-measure ONLY this single app (~1 ms) instead of rescanning all installed apps!
@@ -294,10 +298,15 @@ public final class CleanerViewModel: ObservableObject {
                     self.errorMessage = msg
                     self.statusMessage = msg
                 } else {
-                    self.errorMessage = nil
                     self.installedApps.removeAll { $0.id == appId }
                     self.selectedAppId = self.installedApps.first?.id
-                    self.statusMessage = "已连根卸载 \(app.name)，共清理 \(summary.removedPaths.count) 处文件（\(CleanerByteFormatter.string(summary.freedBytes))）"
+                    if summary.errors.isEmpty {
+                        self.errorMessage = nil
+                        self.statusMessage = "已连根卸载 \(app.name)，共清理 \(summary.removedPaths.count) 处文件（\(CleanerByteFormatter.string(summary.freedBytes))）"
+                    } else {
+                        self.errorMessage = "\(app.name) 本体已卸载，但有 \(summary.errors.count) 处残留未能删除：\(summary.errors.first ?? "")"
+                        self.statusMessage = "已卸载 \(app.name) 本体，部分残留跳过（\(summary.errors.count) 处）"
+                    }
                 }
             }
         }

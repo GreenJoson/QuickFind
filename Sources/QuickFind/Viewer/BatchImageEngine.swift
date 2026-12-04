@@ -285,9 +285,28 @@ public enum BatchImageEngine {
             : config.pattern
         let needsDimensions = pattern.contains("{w}") || pattern.contains("{h}")
 
-        let sourceSet = Set(urls.map { $0.standardizedFileURL.path.lowercased() })
+        // Respect actual volume case-sensitivity (APFS default on macOS is case-insensitive)
+        var dirCaseSensitiveCache: [String: Bool] = [:]
+        func pathKey(for url: URL) -> String {
+            let dir = url.deletingLastPathComponent()
+            let dirPath = dir.path
+            let isCaseSensitive: Bool
+            if let cached = dirCaseSensitiveCache[dirPath] {
+                isCaseSensitive = cached
+            } else {
+                let vals = try? dir.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+                let cs = vals?.volumeSupportsCaseSensitiveNames ?? false
+                dirCaseSensitiveCache[dirPath] = cs
+                isCaseSensitive = cs
+            }
+            return isCaseSensitive ? url.path : url.path.lowercased()
+        }
+
+        let sourceSet = Set(urls.map { pathKey(for: $0.standardizedFileURL) })
         var draftTargets: [(url: URL, newName: String, targetURL: URL, baseError: String?)] = []
         draftTargets.reserveCapacity(urls.count)
+
+        let tokenRegex = try? NSRegularExpression(pattern: "\\{(name|date|time|parent|ext|w|h|n(?::0[2-6])?)\\}")
 
         for (idx, url) in urls.enumerated() {
             let stdURL = url.standardizedFileURL
@@ -300,20 +319,38 @@ public enum BatchImageEngine {
             }
 
             let seqVal = config.startNumber + idx * max(1, config.step)
+            let dims = needsDimensions ? ImageViewerService.fastReadImageDimensions(url: stdURL) : nil
+
+            // Single-pass tokenization so literal "{date}" or "{n}" inside original filenames is NEVER double-interpreted!
             var rendered = pattern
-            rendered = rendered.replacingOccurrences(of: "{name}", with: stem)
-            rendered = rendered.replacingOccurrences(of: "{date}", with: dateStr)
-            rendered = rendered.replacingOccurrences(of: "{time}", with: timeStr)
-            rendered = rendered.replacingOccurrences(of: "{parent}", with: parentName)
-            rendered = rendered.replacingOccurrences(of: "{ext}", with: ext.lowercased())
-
-            // Sequence tokens: {n}, {n:02}, {n:03}, {n:04}, {n:05}
-            rendered = replaceSequenceTokens(in: rendered, value: seqVal)
-
-            if needsDimensions {
-                let dims = ImageViewerService.fastReadImageDimensions(url: stdURL)
-                rendered = rendered.replacingOccurrences(of: "{w}", with: dims.map { "\($0.width)" } ?? "0")
-                rendered = rendered.replacingOccurrences(of: "{h}", with: dims.map { "\($0.height)" } ?? "0")
+            if let regex = tokenRegex {
+                let nsPattern = pattern as NSString
+                let matches = regex.matches(in: pattern, range: NSRange(location: 0, length: nsPattern.length))
+                let mutable = NSMutableString(string: pattern)
+                for match in matches.reversed() {
+                    let token = nsPattern.substring(with: match.range)
+                    let replacement: String
+                    switch token {
+                    case "{name}": replacement = stem
+                    case "{date}": replacement = dateStr
+                    case "{time}": replacement = timeStr
+                    case "{parent}": replacement = parentName
+                    case "{ext}": replacement = ext.lowercased()
+                    case "{w}": replacement = dims.map { "\($0.width)" } ?? "0"
+                    case "{h}": replacement = dims.map { "\($0.height)" } ?? "0"
+                    case "{n}": replacement = "\(seqVal)"
+                    default:
+                        if token.hasPrefix("{n:0"), token.hasSuffix("}"),
+                           let widthChar = token.dropFirst(4).first,
+                           let width = Int(String(widthChar)), width >= 2, width <= 6 {
+                            replacement = String(format: "%0\(width)d", seqVal)
+                        } else {
+                            replacement = token
+                        }
+                    }
+                    mutable.replaceCharacters(in: match.range, with: replacement)
+                }
+                rendered = mutable as String
             }
 
             switch config.caseMode {
@@ -337,16 +374,16 @@ public enum BatchImageEngine {
             draftTargets.append((stdURL, finalName, targetURL, err))
         }
 
-        // Count target path frequencies (case-insensitive for macOS APFS default)
+        // Count target path frequencies using volume-appropriate key comparison
         var targetCounts: [String: Int] = [:]
         for item in draftTargets {
-            let key = item.targetURL.path.lowercased()
+            let key = pathKey(for: item.targetURL)
             targetCounts[key, default: 0] += 1
         }
 
         return draftTargets.map { item in
             var conflict = item.baseError
-            let targetKey = item.targetURL.path.lowercased()
+            let targetKey = pathKey(for: item.targetURL)
             if conflict == nil {
                 if (targetCounts[targetKey] ?? 0) > 1 {
                     conflict = "批量重命名结果存在重名冲突"
@@ -365,20 +402,6 @@ public enum BatchImageEngine {
                 conflictReason: conflict
             )
         }
-    }
-
-    private static func replaceSequenceTokens(in text: String, value: Int) -> String {
-        var out = text
-        for width in 2...6 {
-            let token = "{n:0\(width)}"
-            if out.contains(token) {
-                out = out.replacingOccurrences(of: token, with: String(format: "%0\(width)d", value))
-            }
-        }
-        if out.contains("{n}") {
-            out = out.replacingOccurrences(of: "{n}", with: "\(value)")
-        }
-        return out
     }
 
     /// Executes batch rename safely via a two-phase temp-UUID rename so swaps (e.g. a.png <-> b.png) never collide.
@@ -405,16 +428,19 @@ public enum BatchImageEngine {
             }
         }
 
-        // Phase 2: move staged temps to final target names
+        // Phase 2: move staged temps to final target names, reporting rollback recovery location if rollback also fails
         var renamed: [(oldURL: URL, newURL: URL)] = []
         for item in staged {
             do {
                 try fm.moveItem(at: item.tempURL, to: item.finalURL)
                 renamed.append((item.oldURL, item.finalURL))
             } catch {
-                // Roll back to original name if phase 2 fails
-                try? fm.moveItem(at: item.tempURL, to: item.oldURL)
-                errors.append("\(item.oldURL.lastPathComponent) → \(item.finalURL.lastPathComponent): \(error.localizedDescription)")
+                do {
+                    try fm.moveItem(at: item.tempURL, to: item.oldURL)
+                    errors.append("\(item.oldURL.lastPathComponent) → \(item.finalURL.lastPathComponent): \(error.localizedDescription)")
+                } catch let rollbackErr {
+                    errors.append("\(item.oldURL.lastPathComponent) 改名及回滚均失败（临时文件保存在 \(item.tempURL.lastPathComponent)）：\(rollbackErr.localizedDescription)")
+                }
             }
         }
 
@@ -423,13 +449,44 @@ public enum BatchImageEngine {
 
     // MARK: - 2. Target Dimension Calculator (Percentage & Aspect-Locked / Free Custom)
 
+    public static let maxAllowedDimensionPx: Int = 16_384
+    public static let maxAllowedTotalPixels: Double = 120_000_000.0
+
     public static func computeTargetSize(
         originalWidth: Int,
         originalHeight: Int,
         config: BatchResizeConfig
     ) -> (width: Int, height: Int) {
         guard originalWidth > 0, originalHeight > 0 else {
-            return (max(1, originalWidth), max(1, originalHeight))
+            return (max(1, min(maxAllowedDimensionPx, originalWidth)), max(1, min(maxAllowedDimensionPx, originalHeight)))
+        }
+
+        let maxDim = Double(maxAllowedDimensionPx)
+
+        func clampPair(_ rawW: Double, _ rawH: Double, preserveAspect: Bool) -> (Int, Int) {
+            var w = max(1.0, rawW)
+            var h = max(1.0, rawH)
+            if preserveAspect {
+                let scaleDown = min(1.0, min(maxDim / w, maxDim / h))
+                w *= scaleDown
+                h *= scaleDown
+                let pixels = w * h
+                if pixels > maxAllowedTotalPixels {
+                    let pxScale = sqrt(maxAllowedTotalPixels / pixels)
+                    w *= pxScale
+                    h *= pxScale
+                }
+            } else {
+                w = min(maxDim, w)
+                h = min(maxDim, h)
+                let pixels = w * h
+                if pixels > maxAllowedTotalPixels {
+                    let pxScale = sqrt(maxAllowedTotalPixels / pixels)
+                    w = max(1.0, w * pxScale)
+                    h = max(1.0, h * pxScale)
+                }
+            }
+            return (max(1, Int(round(w))), max(1, Int(round(h))))
         }
 
         switch config.mode {
@@ -438,41 +495,33 @@ public enum BatchImageEngine {
 
         case .percentage:
             let pct = max(1.0, min(200.0, config.percentage)) / 100.0
-            let w = max(1, Int(round(Double(originalWidth) * pct)))
-            let h = max(1, Int(round(Double(originalHeight) * pct)))
-            return (w, h)
+            return clampPair(Double(originalWidth) * pct, Double(originalHeight) * pct, preserveAspect: true)
 
         case .customPixels:
-            let validW = (config.customWidth ?? 0) >= 1 ? config.customWidth : nil
-            let validH = (config.customHeight ?? 0) >= 1 ? config.customHeight : nil
+            let validW: Double? = config.customWidth.flatMap { $0 >= 1 ? Double(min($0, maxAllowedDimensionPx)) : nil }
+            let validH: Double? = config.customHeight.flatMap { $0 >= 1 ? Double(min($0, maxAllowedDimensionPx)) : nil }
 
             if config.lockAspectRatio {
-                // Enforce exact aspect ratio of this image based on the anchor axis
                 let ratio = Double(originalHeight) / Double(originalWidth)
                 switch config.anchorAxis {
                 case .width:
                     if let targetW = validW {
-                        let targetH = max(1, Int(round(Double(targetW) * ratio)))
-                        return (targetW, targetH)
+                        return clampPair(targetW, targetW * ratio, preserveAspect: true)
                     } else if let targetH = validH {
-                        let targetW = max(1, Int(round(Double(targetH) / ratio)))
-                        return (targetW, targetH)
+                        return clampPair(targetH / ratio, targetH, preserveAspect: true)
                     }
                 case .height:
                     if let targetH = validH {
-                        let targetW = max(1, Int(round(Double(targetH) / ratio)))
-                        return (targetW, targetH)
+                        return clampPair(targetH / ratio, targetH, preserveAspect: true)
                     } else if let targetW = validW {
-                        let targetH = max(1, Int(round(Double(targetW) * ratio)))
-                        return (targetW, targetH)
+                        return clampPair(targetW, targetW * ratio, preserveAspect: true)
                     }
                 }
                 return (originalWidth, originalHeight)
             } else {
-                // Unlocked: independent custom width and height (stretch/squash to exact requested pixels)
-                let targetW = validW ?? originalWidth
-                let targetH = validH ?? originalHeight
-                return (max(1, targetW), max(1, targetH))
+                let targetW = validW ?? Double(originalWidth)
+                let targetH = validH ?? Double(originalHeight)
+                return clampPair(targetW, targetH, preserveAspect: false)
             }
         }
     }
@@ -480,17 +529,20 @@ public enum BatchImageEngine {
     // MARK: - 3. Smart Optimal-Algorithm Compression Engine
 
     /// Races GitHub's best open-source encoders (cwebp, avifenc, cjpeg/mozjpeg, pngquant+oxipng, ffmpeg palette, Apple HEIC/ImageIO)
-    /// and returns the smallest valid output for the requested strategy.
+    /// and returns the smallest valid output honoring requested format & lossless constraints strictly.
     public static func compressBestAlgorithm(
         cgImage: CGImage,
         originalExtension: String,
         originalFileBytes: Data? = nil,
         wasResized: Bool = false,
+        sourceBitsPerComponent: Int? = nil,
         config: BatchCompressConfig
     ) throws -> CompressionCandidateResult {
+        if Task.isCancelled { throw CancellationError() }
         let q = config.lossless ? 1.0 : max(0.20, min(0.96, config.quality))
         let qInt = max(20, min(100, Int(round(q * 100))))
         let lowerExt = originalExtension.lowercased()
+        let effectiveBitsPerComponent = max(cgImage.bitsPerComponent, sourceBitsPerComponent ?? cgImage.bitsPerComponent)
 
         var candidates: [CompressionCandidateResult] = []
 
@@ -500,29 +552,69 @@ public enum BatchImageEngine {
             case "png":
                 candidates.append(contentsOf: encodePNGCandidates(cgImage: cgImage, quality: q, lossless: config.lossless))
             case "jpg", "jpeg":
+                if config.lossless {
+                    throw ImageExportError.encodingFailed("JPG 不支持真无损重编码，请取消「无损模式」或切换为 PNG / WebP / AVIF")
+                }
                 candidates.append(contentsOf: encodeJPEGCandidates(cgImage: cgImage, quality: q))
             case "webp":
+                if config.lossless && effectiveBitsPerComponent > 8 {
+                    throw ImageExportError.encodingFailed("16-bit 图像无法无损转为 8-bit WebP，请使用 PNG")
+                }
                 if let webp = encodeWebPCandidate(cgImage: cgImage, qualityInt: qInt, lossless: config.lossless) {
                     candidates.append(webp)
                 }
             case "avif":
+                if config.lossless && effectiveBitsPerComponent > 8 {
+                    throw ImageExportError.encodingFailed("高位深图像在当前 AVIF 无损模式下已跳过，请使用 PNG 保留完整精度")
+                }
                 if let avif = encodeAVIFCandidate(cgImage: cgImage, qualityInt: qInt, lossless: config.lossless) {
                     candidates.append(avif)
                 }
             case "heic", "heif":
+                if config.lossless {
+                    throw ImageExportError.encodingFailed("HEIC 编码器仅支持有损画质，请取消「无损模式」或切换为 PNG / WebP / AVIF")
+                }
                 if let heic = encodeImageIOCandidate(cgImage: cgImage, utType: UTType.heic.identifier, ext: "heic", quality: q, label: "Apple HEIC") {
                     candidates.append(heic)
                 }
             default:
-                // For PSD / TIFF / BMP / RAW / GIF etc., pick PNG if image has alpha else JPEG best-of
+                // Never silently flatten PSD / GIF / RAW / SVG / TIFF into PNG/JPG when user explicitly chose "保持原格式"!
+                throw ImageExportError.encodingFailed(".\(lowerExt.isEmpty ? "unknown" : lowerExt) 格式不支持「保持原格式」直接压缩（避免丢失图层/动画/原始数据），请在上方选择目标输出格式")
+            }
+
+            if config.preventBloat, !wasResized, let origData = originalFileBytes, !origData.isEmpty {
+                let normalizedExt = (lowerExt == "jpeg") ? "jpg" : lowerExt
+                candidates.append(CompressionCandidateResult(
+                    data: origData,
+                    fileExtension: normalizedExt,
+                    algorithmName: "原图已最优 (保留原字节)"
+                ))
+            }
+
+        case .autoSmallest:
+            let allow8BitLosslessEncoders = !config.lossless || effectiveBitsPerComponent <= 8
+            if allow8BitLosslessEncoders,
+               let webp = encodeWebPCandidate(cgImage: cgImage, qualityInt: qInt, lossless: config.lossless) {
+                candidates.append(webp)
+            }
+            if allow8BitLosslessEncoders,
+               let avif = encodeAVIFCandidate(cgImage: cgImage, qualityInt: qInt, lossless: config.lossless) {
+                candidates.append(avif)
+            }
+            if config.lossless {
+                // Strictly true-lossless candidates only!
+                candidates.append(contentsOf: encodePNGCandidates(cgImage: cgImage, quality: 1.0, lossless: true))
+            } else {
+                if let heic = encodeImageIOCandidate(cgImage: cgImage, utType: UTType.heic.identifier, ext: "heic", quality: q, label: "Apple HEIC") {
+                    candidates.append(heic)
+                }
                 if imageHasAlpha(cgImage) {
-                    candidates.append(contentsOf: encodePNGCandidates(cgImage: cgImage, quality: q, lossless: config.lossless))
+                    candidates.append(contentsOf: encodePNGCandidates(cgImage: cgImage, quality: q, lossless: false))
                 } else {
                     candidates.append(contentsOf: encodeJPEGCandidates(cgImage: cgImage, quality: q))
                 }
             }
 
-            // Never bloat an already well-compressed original file when dimensions didn't change
             if config.preventBloat, !wasResized, let origData = originalFileBytes, !origData.isEmpty,
                ["png", "jpg", "jpeg", "webp", "avif", "heic", "heif"].contains(lowerExt) {
                 let normalizedExt = (lowerExt == "jpeg") ? "jpg" : lowerExt
@@ -533,54 +625,52 @@ public enum BatchImageEngine {
                 ))
             }
 
-        case .autoSmallest:
-            // Race the top open-source algorithms across modern & compatible formats and pick absolute smallest!
-            if let webp = encodeWebPCandidate(cgImage: cgImage, qualityInt: qInt, lossless: config.lossless) {
-                candidates.append(webp)
-            }
-            if let avif = encodeAVIFCandidate(cgImage: cgImage, qualityInt: qInt, lossless: config.lossless) {
-                candidates.append(avif)
-            }
-            if let heic = encodeImageIOCandidate(cgImage: cgImage, utType: UTType.heic.identifier, ext: "heic", quality: q, label: "Apple HEIC") {
-                candidates.append(heic)
-            }
-            if imageHasAlpha(cgImage) {
-                candidates.append(contentsOf: encodePNGCandidates(cgImage: cgImage, quality: q, lossless: config.lossless))
-            } else {
-                candidates.append(contentsOf: encodeJPEGCandidates(cgImage: cgImage, quality: q))
-            }
-
         case .webp:
+            if config.lossless && effectiveBitsPerComponent > 8 {
+                throw ImageExportError.encodingFailed("WebP 无损仅支持 8-bit 通道，高位深原图请改用 PNG 或关闭无损模式")
+            }
             if let webp = encodeWebPCandidate(cgImage: cgImage, qualityInt: qInt, lossless: config.lossless) {
                 candidates.append(webp)
+            } else {
+                throw ImageExportError.webpToolUnavailable
             }
 
         case .avif:
+            if config.lossless && effectiveBitsPerComponent > 8 {
+                throw ImageExportError.encodingFailed("高位深原图请改用 PNG 或关闭无损模式以避免位深截断")
+            }
             if let avif = encodeAVIFCandidate(cgImage: cgImage, qualityInt: qInt, lossless: config.lossless) {
                 candidates.append(avif)
+            } else {
+                throw ImageExportError.encodingFailed("未检测到 avifenc 编码器或编码失败（可用 brew install libavif 安装）")
             }
 
         case .jpg:
+            if config.lossless {
+                throw ImageExportError.encodingFailed("JPG 仅支持有损压缩，请取消勾选「无损模式」")
+            }
             candidates.append(contentsOf: encodeJPEGCandidates(cgImage: cgImage, quality: q))
 
         case .png:
             candidates.append(contentsOf: encodePNGCandidates(cgImage: cgImage, quality: q, lossless: config.lossless))
 
         case .heic:
+            if config.lossless {
+                throw ImageExportError.encodingFailed("Apple HEIC 仅支持有损压缩，请取消勾选「无损模式」")
+            }
             if let heic = encodeImageIOCandidate(cgImage: cgImage, utType: UTType.heic.identifier, ext: "heic", quality: q, label: "Apple HEIC") {
                 candidates.append(heic)
+            } else {
+                throw ImageExportError.encodingFailed("HEIC 编码失败")
             }
         }
+
+        if Task.isCancelled { throw CancellationError() }
 
         if let best = candidates.filter({ !$0.data.isEmpty }).min(by: { $0.data.count < $1.data.count }) {
             return best
         }
-
-        // Guaranteed fallback via ImageIO PNG
-        if let fallback = encodeImageIOCandidate(cgImage: cgImage, utType: UTType.png.identifier, ext: "png", quality: nil, label: "ImageIO PNG") {
-            return fallback
-        }
-        throw ImageExportError.encodingFailed("无可用的图像编码器")
+        throw ImageExportError.encodingFailed("所选格式没有可用的图像编码器")
     }
 
     // MARK: - Batch Execution Runner
@@ -604,10 +694,17 @@ public enum BatchImageEngine {
 
         var reports: [BatchItemProcessReport] = []
         reports.reserveCapacity(total)
+        var usedSubfolderKeys: Set<String> = []
 
         for (idx, url) in urls.enumerated() {
             if Task.isCancelled { break }
-            let report = await processSingleImage(url: url, config: config, sharedOutputDir: sharedOutputDir)
+            let report = await processSingleImage(
+                url: url,
+                config: config,
+                sharedOutputDir: sharedOutputDir,
+                usedSubfolderKeys: &usedSubfolderKeys
+            )
+            if Task.isCancelled { break }
             reports.append(report)
             onProgress(idx + 1, total, report)
         }
@@ -615,13 +712,105 @@ public enum BatchImageEngine {
         return BatchProcessSummary(items: reports, outputDirectory: sharedOutputDir)
     }
 
+    private static func isMultiFrameImage(at url: URL) -> Bool {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil) else { return false }
+        return CGImageSourceGetCount(src) > 1
+    }
+
+    private static func actualContainerExtension(at url: URL) -> String? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let typeId = CGImageSourceGetType(src) as String? else {
+            return nil
+        }
+        switch typeId {
+        case UTType.png.identifier: return "png"
+        case UTType.jpeg.identifier: return "jpg"
+        case UTType.webP.identifier: return "webp"
+        case UTType.heic.identifier, UTType.heif.identifier: return "heic"
+        case "public.avif": return "avif"
+        default: return nil
+        }
+    }
+
+    private static func fileIdentity(_ url: URL) -> (dev: Int32, ino: UInt64)? {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else { return nil }
+        return (st.st_dev, st.st_ino)
+    }
+
+    private static func isSameFileOnDisk(_ a: URL, _ b: URL) -> Bool {
+        guard let idA = fileIdentity(a), let idB = fileIdentity(b) else { return false }
+        return idA.dev == idB.dev && idA.ino == idB.ino
+    }
+
+    /// Writes `data` exclusively using POSIX `O_CREAT | O_EXCL` (`.withoutOverwriting`) so concurrent tasks or cloud sync
+    /// can NEVER be silently clobbered. On collision, atomically increments suffix until a free filename succeeds.
+    private static func writeExclusiveNewFile(
+        data: Data,
+        in dir: URL,
+        baseName: String,
+        ext: String,
+        usedKeys: inout Set<String>
+    ) throws -> URL {
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        var suffix = 1
+        while suffix <= 10_000 {
+            let name = (suffix == 1) ? "\(baseName).\(ext)" : "\(baseName)_\(suffix).\(ext)"
+            let candidate = dir.appendingPathComponent(name).standardizedFileURL
+            let key = candidate.path.lowercased()
+            if usedKeys.contains(key) {
+                suffix += 1
+                continue
+            }
+            do {
+                try data.write(to: candidate, options: .withoutOverwriting)
+                usedKeys.insert(key)
+                return candidate
+            } catch let err as NSError where err.domain == NSCocoaErrorDomain && err.code == NSFileWriteFileExistsError {
+                usedKeys.insert(key)
+                suffix += 1
+            } catch let err as NSError where err.domain == NSPOSIXErrorDomain && err.code == Int(EEXIST) {
+                usedKeys.insert(key)
+                suffix += 1
+            }
+        }
+        throw ImageExportError.encodingFailed("目标目录重名过多，无法生成独占文件名")
+    }
+
     private static func processSingleImage(
         url: URL,
         config: BatchCompressConfig,
-        sharedOutputDir: URL?
+        sharedOutputDir: URL?,
+        usedSubfolderKeys: inout Set<String>
     ) async -> BatchItemProcessReport {
         let attrs = try? FileManager.default.attributesOfItem(atPath: url.path)
         let origBytes = (attrs?[.size] as? NSNumber)?.int64Value ?? 0
+        let initialSourceId = fileIdentity(url)
+
+        if Task.isCancelled {
+            return BatchItemProcessReport(
+                sourceURL: url, outputURL: nil, originalBytes: origBytes, outputBytes: origBytes,
+                originalSize: .zero, outputSize: .zero, winningAlgorithm: "-", errorMessage: "已取消"
+            )
+        }
+
+        // Guard animated multi-frame images (GIF/APNG/animated WebP) and verify real container format in keepOriginal mode
+        if config.outputFormat == .keepOriginal {
+            if isMultiFrameImage(at: url) {
+                return BatchItemProcessReport(
+                    sourceURL: url, outputURL: nil, originalBytes: origBytes, outputBytes: origBytes,
+                    originalSize: .zero, outputSize: .zero, winningAlgorithm: "-",
+                    errorMessage: "动图（多帧图像）已跳过，避免丢失动画帧"
+                )
+            }
+            if actualContainerExtension(at: url) == nil {
+                return BatchItemProcessReport(
+                    sourceURL: url, outputURL: nil, originalBytes: origBytes, outputBytes: origBytes,
+                    originalSize: .zero, outputSize: .zero, winningAlgorithm: "-",
+                    errorMessage: "该文件实际容器格式不支持「保持原格式」压缩（避免丢失图层/RAW 数据），请选择具体输出格式"
+                )
+            }
+        }
 
         guard let decoded = await ImageViewerService.loadCGImage(from: url) else {
             return BatchItemProcessReport(
@@ -636,49 +825,160 @@ public enum BatchImageEngine {
             )
         }
 
+        if Task.isCancelled {
+            return BatchItemProcessReport(
+                sourceURL: url, outputURL: nil, originalBytes: origBytes, outputBytes: origBytes,
+                originalSize: CGSize(width: decoded.width, height: decoded.height),
+                outputSize: CGSize(width: decoded.width, height: decoded.height),
+                winningAlgorithm: "-", errorMessage: "已取消"
+            )
+        }
+
         let origSize = CGSize(width: decoded.width, height: decoded.height)
+        // Capture bit depth BEFORE any 8-bit CGContext resize so 16-bit images are accurately detected in lossless mode!
+        let sourceBitsPerComponent = decoded.bitsPerComponent
         let targetDims = computeTargetSize(originalWidth: decoded.width, originalHeight: decoded.height, config: config.resize)
         let wasResized = (targetDims.width != decoded.width || targetDims.height != decoded.height)
 
         let workingImg: CGImage
-        if wasResized, let resized = ImageViewerService.resizeImageExact(decoded, targetWidth: targetDims.width, targetHeight: targetDims.height) {
+        if wasResized {
+            guard let resized = ImageViewerService.resizeImageExact(decoded, targetWidth: targetDims.width, targetHeight: targetDims.height) else {
+                return BatchItemProcessReport(
+                    sourceURL: url,
+                    outputURL: nil,
+                    originalBytes: origBytes,
+                    outputBytes: origBytes,
+                    originalSize: origSize,
+                    outputSize: origSize,
+                    winningAlgorithm: "-",
+                    errorMessage: "目标尺寸过大或内存不足，缩放失败"
+                )
+            }
             workingImg = resized
         } else {
             workingImg = decoded
         }
 
         let origData = (!wasResized && config.preventBloat) ? (try? Data(contentsOf: url)) : nil
+        let effectiveExt = actualContainerExtension(at: url) ?? url.pathExtension
 
         do {
-            let best = try await Task.detached(priority: .userInitiated) {
-                try compressBestAlgorithm(
-                    cgImage: workingImg,
-                    originalExtension: url.pathExtension,
-                    originalFileBytes: origData,
-                    wasResized: wasResized,
-                    config: config
-                )
-            }.value
-
-            let destURL: URL
-            let baseName = url.deletingPathExtension().lastPathComponent
-            let destDir: URL
-            if config.destination == .subfolder {
-                destDir = sharedOutputDir ?? url.deletingLastPathComponent().appendingPathComponent("QuickFind_Batch", isDirectory: true)
-                try FileManager.default.createDirectory(at: destDir, withIntermediateDirectories: true)
-                destURL = destDir.appendingPathComponent("\(baseName).\(best.fileExtension)")
-            } else {
-                destDir = url.deletingLastPathComponent()
-                let candidateDest = destDir.appendingPathComponent("\(baseName).\(best.fileExtension)")
-                destURL = candidateDest
+            // Structured child task via TaskGroup so parent Task cancellation propagates immediately into encoder subprocesses!
+            let best: CompressionCandidateResult = try await withThrowingTaskGroup(of: CompressionCandidateResult.self) { group in
+                group.addTask(priority: .userInitiated) {
+                    try compressBestAlgorithm(
+                        cgImage: workingImg,
+                        originalExtension: effectiveExt,
+                        originalFileBytes: origData,
+                        wasResized: wasResized,
+                        sourceBitsPerComponent: sourceBitsPerComponent,
+                        config: config
+                    )
+                }
+                guard let first = try await group.next() else {
+                    throw CancellationError()
+                }
+                return first
             }
 
-            try best.data.write(to: destURL, options: .atomic)
+            if Task.isCancelled {
+                throw CancellationError()
+            }
 
-            // If overwriting and format extension changed (e.g., autoSmallest chose .webp for photo.png), remove old source
-            if config.destination == .overwriteOriginal,
-               destURL.standardizedFileURL != url.standardizedFileURL {
-                try? FileManager.default.removeItem(at: url)
+            let baseName = url.deletingPathExtension().lastPathComponent
+            let destURL: URL
+            var algorithmLabel = best.algorithmName
+
+            if config.destination == .subfolder {
+                let destDir = sharedOutputDir ?? url.deletingLastPathComponent().appendingPathComponent("QuickFind_Batch", isDirectory: true)
+                if Task.isCancelled { throw CancellationError() }
+                destURL = try writeExclusiveNewFile(
+                    data: best.data,
+                    in: destDir,
+                    baseName: baseName,
+                    ext: best.fileExtension,
+                    usedKeys: &usedSubfolderKeys
+                )
+            } else {
+                let destDir = url.deletingLastPathComponent()
+                let desiredDest = destDir.appendingPathComponent("\(baseName).\(best.fileExtension)").standardizedFileURL
+                let sameUnderlyingFile = isSameFileOnDisk(desiredDest, url)
+
+                if algorithmLabel.contains("保留原字节") && sameUnderlyingFile {
+                    algorithmLabel = "原图已最优 (跳过写入)"
+                    return BatchItemProcessReport(
+                        sourceURL: url,
+                        outputURL: url,
+                        originalBytes: origBytes,
+                        outputBytes: origBytes,
+                        originalSize: origSize,
+                        outputSize: CGSize(width: workingImg.width, height: workingImg.height),
+                        winningAlgorithm: algorithmLabel,
+                        errorMessage: nil
+                    )
+                }
+
+                if Task.isCancelled { throw CancellationError() }
+
+                if sameUnderlyingFile, let origId = initialSourceId {
+                    // Atomically write to an exclusive sibling staging file FIRST so partial writes or disk-full
+                    // can NEVER corrupt the original file; only swap in via APFS atomic replaceItemAt if inode still matches!
+                    var stageKeys: Set<String> = []
+                    let stagedURL = try writeExclusiveNewFile(
+                        data: best.data,
+                        in: destDir,
+                        baseName: ".qf_stage_\(UUID().uuidString)",
+                        ext: best.fileExtension,
+                        usedKeys: &stageKeys
+                    )
+                    if let curId = fileIdentity(desiredDest), curId.dev == origId.dev && curId.ino == origId.ino {
+                        do {
+                            _ = try FileManager.default.replaceItemAt(desiredDest, withItemAt: stagedURL, backupItemName: nil, options: [])
+                            destURL = desiredDest
+                        } catch {
+                            try? FileManager.default.removeItem(at: stagedURL)
+                            throw error
+                        }
+                    } else {
+                        // Source changed concurrently: promote staged output to an exclusive separate file and leave the new occupant untouched!
+                        var localUsed: Set<String> = []
+                        let safeAlt = try writeExclusiveNewFile(
+                            data: best.data,
+                            in: destDir,
+                            baseName: baseName,
+                            ext: best.fileExtension,
+                            usedKeys: &localUsed
+                        )
+                        try? FileManager.default.removeItem(at: stagedURL)
+                        destURL = safeAlt
+                    }
+                } else {
+                    // Different extension: commit exclusively (O_CREAT | O_EXCL) so an unrelated existing file is NEVER clobbered!
+                    var localUsed: Set<String> = []
+                    destURL = try writeExclusiveNewFile(
+                        data: best.data,
+                        in: destDir,
+                        baseName: baseName,
+                        ext: best.fileExtension,
+                        usedKeys: &localUsed
+                    )
+
+                    // Move original to Trash (recoverable!) only if its inode STILL matches pre-processed source and differs from destURL
+                    if let origId = initialSourceId, !isSameFileOnDisk(destURL, url) {
+                        if let trashErr = trashIfInodeMatches(url: url, expectedId: origId) {
+                            return BatchItemProcessReport(
+                                sourceURL: url,
+                                outputURL: destURL,
+                                originalBytes: origBytes,
+                                outputBytes: Int64(best.data.count),
+                                originalSize: origSize,
+                                outputSize: CGSize(width: workingImg.width, height: workingImg.height),
+                                winningAlgorithm: algorithmLabel,
+                                errorMessage: "新文件已独占保存为 \(destURL.lastPathComponent)，原文件已保留（\(trashErr)）"
+                            )
+                        }
+                    }
+                }
             }
 
             return BatchItemProcessReport(
@@ -688,8 +988,19 @@ public enum BatchImageEngine {
                 outputBytes: Int64(best.data.count),
                 originalSize: origSize,
                 outputSize: CGSize(width: workingImg.width, height: workingImg.height),
-                winningAlgorithm: best.algorithmName,
+                winningAlgorithm: algorithmLabel,
                 errorMessage: nil
+            )
+        } catch is CancellationError {
+            return BatchItemProcessReport(
+                sourceURL: url,
+                outputURL: nil,
+                originalBytes: origBytes,
+                outputBytes: origBytes,
+                originalSize: origSize,
+                outputSize: CGSize(width: workingImg.width, height: workingImg.height),
+                winningAlgorithm: "-",
+                errorMessage: "已取消"
             )
         } catch {
             return BatchItemProcessReport(
@@ -881,8 +1192,12 @@ public enum BatchImageEngine {
         }
         args.append(contentsOf: [inURL.path, outURL.path])
 
-        if runTool(avifenc, arguments: args), let data = try? Data(contentsOf: outURL), !data.isEmpty {
-            return CompressionCandidateResult(data: data, fileExtension: "avif", algorithmName: "avifenc (AV1超强压缩)")
+        let (ok, stderrText) = runToolWithStderr(avifenc, arguments: args)
+        if ok, let data = try? Data(contentsOf: outURL), !data.isEmpty {
+            if lossless && stderrText.localizedCaseInsensitiveContains("warning") {
+                return nil
+            }
+            return CompressionCandidateResult(data: data, fileExtension: "avif", algorithmName: lossless ? "avifenc (真无损AVIF)" : "avifenc (AV1超强压缩)")
         }
         return nil
     }
@@ -953,7 +1268,12 @@ public enum BatchImageEngine {
         return nil
     }
 
-    private static func runTool(_ executable: String, arguments: [String]) -> Bool {
+    private static func runTool(_ executable: String, arguments: [String], timeoutSeconds: TimeInterval = 45) -> Bool {
+        runToolWithStderr(executable, arguments: arguments, timeoutSeconds: timeoutSeconds).ok
+    }
+
+    private static func runToolWithStderr(_ executable: String, arguments: [String], timeoutSeconds: TimeInterval = 45) -> (ok: Bool, stderr: String) {
+        if Task.isCancelled { return (false, "") }
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
         process.arguments = arguments
@@ -961,20 +1281,74 @@ public enum BatchImageEngine {
         process.standardError = stderrPipe
         process.standardOutput = FileHandle.nullDevice
 
-        let group = DispatchGroup()
-        group.enter()
+        final class DataBox: @unchecked Sendable { var data = Data() }
+        let errBox = DataBox()
+        let stderrGroup = DispatchGroup()
+        let exitSem = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in
+            exitSem.signal()
+        }
+
+        stderrGroup.enter()
         do {
             try process.run()
         } catch {
-            group.leave()
-            return false
+            stderrGroup.leave()
+            return (false, "")
         }
         DispatchQueue.global(qos: .utility).async {
-            _ = stderrPipe.fileHandleForReading.readDataToEndOfFile()
-            group.leave()
+            errBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            stderrGroup.leave()
         }
-        process.waitUntilExit()
-        group.wait()
-        return process.terminationStatus == 0
+
+        // Poll exit semaphore briefly so Task cancellation or timeout terminates hung encoder cleanly!
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while exitSem.wait(timeout: .now() + 0.15) == .timedOut {
+            if Task.isCancelled || Date() >= deadline {
+                if process.isRunning {
+                    process.terminate()
+                    _ = exitSem.wait(timeout: .now() + 1.0)
+                    if process.isRunning {
+                        kill(process.processIdentifier, SIGKILL)
+                        _ = exitSem.wait(timeout: .now() + 0.5)
+                    }
+                }
+                if stderrGroup.wait(timeout: .now() + 1.0) == .timedOut {
+                    try? stderrPipe.fileHandleForReading.close()
+                }
+                return (false, "")
+            }
+        }
+        if stderrGroup.wait(timeout: .now() + 2.0) == .timedOut {
+            // Never read `errBox.data` concurrently while the background reader may still be writing,
+            // and never accept an encoder output with incomplete diagnostics!
+            try? stderrPipe.fileHandleForReading.close()
+            return (false, "")
+        }
+        let errText = String(data: errBox.data, encoding: .utf8) ?? ""
+        return (!Task.isCancelled && process.terminationStatus == 0, errText)
+    }
+
+    /// Moves `url` to macOS Trash (recoverable!) only if `fstatat` on its pinned parent directory FD still matches `expectedId`.
+    private static func trashIfInodeMatches(url: URL, expectedId: (dev: Int32, ino: UInt64)) -> String? {
+        let dirPath = url.deletingLastPathComponent().path
+        let fileName = url.lastPathComponent
+        let dirFD = open(dirPath, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+        guard dirFD >= 0 else { return "父目录无法校验" }
+        defer { close(dirFD) }
+
+        var st = stat()
+        guard fstatat(dirFD, fileName, &st, AT_SYMLINK_NOFOLLOW) == 0 else {
+            return errno == ENOENT ? nil : "原文件无法校验"
+        }
+        guard st.st_dev == expectedId.dev && st.st_ino == expectedId.ino else {
+            return "原文件在处理期间已发生变更"
+        }
+        do {
+            try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+            return nil
+        } catch {
+            return error.localizedDescription
+        }
     }
 }

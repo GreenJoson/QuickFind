@@ -6,38 +6,39 @@ struct SettingsView: View {
     @ObservedObject var viewModel: SearchViewModel
 
     @State private var newExcludedName: String = ""
+    @State private var selectedAIProviderId: String = "groq"
     @State private var launchAtLoginError: String?
 
     var body: some View {
         TabView {
             generalTab
                 .tabItem {
-                    Label("常规", systemImage: "gearshape")
+                    Label(L10n.t("常规"), systemImage: "gearshape")
                 }
 
             foldersTab
                 .tabItem {
-                    Label("索引目录", systemImage: "folder")
+                    Label(L10n.t("索引目录"), systemImage: "folder")
                 }
 
             exclusionsTab
                 .tabItem {
-                    Label("过滤排除", systemImage: "line.3.horizontal.decrease.circle")
+                    Label(L10n.t("过滤排除"), systemImage: "line.3.horizontal.decrease.circle")
                 }
 
             translationTab
                 .tabItem {
-                    Label("翻译", systemImage: "character.book.closed")
+                    Label(L10n.t("翻译"), systemImage: "character.book.closed")
                 }
 
             captureAndRecorderTab
                 .tabItem {
-                    Label("截图与录屏", systemImage: "camera.viewfinder")
+                    Label(L10n.t("截图与录屏"), systemImage: "camera.viewfinder")
                 }
 
             aboutTab
                 .tabItem {
-                    Label("关于 QuickFind", systemImage: "info.circle")
+                    Label(L10n.t("关于 QuickFind"), systemImage: "info.circle")
                 }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -48,7 +49,19 @@ struct SettingsView: View {
 
     private var generalTab: some View {
         Form {
-            Section("呼出快捷键") {
+            Section(L10n.t("界面语言")) {
+                Picker(L10n.t("界面语言"), selection: $settings.appLanguage) {
+                    ForEach(AppLanguage.allCases) { lang in
+                        Text(lang.displayName).tag(lang)
+                    }
+                }
+                .pickerStyle(.menu)
+                Text("支持简体中文、English、繁體中文、日本語，切换后立即生效无需重启。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            Section(L10n.t("全局快捷键")) {
                 Picker("文件搜索快捷键", selection: $settings.hotkeyPresetId) {
                     ForEach(HotkeyPreset.allPresets) { preset in
                         Text(preset.label).tag(preset.id)
@@ -139,11 +152,6 @@ struct SettingsView: View {
                     .onChange(of: settings.includeHiddenFiles) { _, _ in
                         viewModel.rebuildIndex()
                     }
-
-                Toggle("截图时自动隐藏 QuickFind 窗口", isOn: $settings.captureHideMainWindow)
-                Text("关闭后（默认）按 ⌥A / ⌥⇧A 截图不会退到后台，可直接截取 QuickFind 自身界面及任意其他软件。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
 
                 Picker("定时全量校验索引", selection: $settings.autoReindexMinutes) {
                     Text("每 15 分钟").tag(15)
@@ -287,15 +295,117 @@ struct SettingsView: View {
     // MARK: - Translation Tab
 
     private var translationTab: some View {
-        Form {
-            Section("DeepSeek AI 翻译（兼容 OpenAI 接口）") {
-                Toggle("启用 DeepSeek AI 翻译", isOn: $settings.enableDeepSeek)
-                SecureField("API Key (sk-...)", text: $settings.deepseekApiKey)
-                TextField("Base URL", text: $settings.deepseekBaseURL)
-                TextField("模型名称", text: $settings.deepseekModel)
-                Text("默认官方地址 https://api.deepseek.com，模型 deepseek-chat；也支持任何 OpenAI 兼容中转站。")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        let enabledCount = settings.aiProviders.filter(\.enabled).count
+        let selectedIdx = settings.aiProviders.firstIndex(where: { $0.id == selectedAIProviderId }) ?? 0
+
+        return Form {
+            Section {
+                VStack(alignment: .leading, spacing: 10) {
+                    HStack {
+                        Text("已启用 \(enabledCount) 个 AI 翻译厂商（支持多厂商同时并发对照）")
+                            .font(.system(size: 11.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Spacer()
+                    }
+
+                    // Multi-vendor preset selector grid (Groq, DeepSeek, SiliconFlow, Qwen, GLM, Kimi, Doubao, OpenRouter, OpenAI, Gemini, Ollama, Custom)
+                    LazyVGrid(columns: [GridItem(.adaptive(minimum: 116), spacing: 7)], spacing: 7) {
+                        ForEach(settings.aiProviders) { provider in
+                            let isSelected = (provider.id == settings.aiProviders[selectedIdx].id)
+                            Button {
+                                selectedAIProviderId = provider.id
+                            } label: {
+                                HStack(spacing: 5) {
+                                    Circle()
+                                        .fill(provider.enabled ? (provider.isConfigured ? Color.green : Color.orange) : Color.gray.opacity(0.35))
+                                        .frame(width: 7, height: 7)
+                                    Text(provider.name)
+                                        .font(.system(size: 11.5, weight: isSelected ? .semibold : .regular))
+                                        .lineLimit(1)
+                                    Spacer(minLength: 0)
+                                }
+                                .padding(.horizontal, 8)
+                                .padding(.vertical, 6)
+                                .background(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.05))
+                                )
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                        .stroke(isSelected ? Color.accentColor : Color.primary.opacity(0.08), lineWidth: isSelected ? 1.4 : 0.8)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                        }
+                    }
+                }
+                .padding(.vertical, 4)
+
+                if settings.aiProviders.indices.contains(selectedIdx) {
+                    let preset = AIProviderPreset.preset(for: settings.aiProviders[selectedIdx].id)
+                    let binding = $settings.aiProviders[selectedIdx]
+
+                    Toggle("启用 \(preset?.name ?? binding.wrappedValue.name)", isOn: binding.enabled)
+
+                    if binding.wrappedValue.requiresApiKey {
+                        SecureField("API Key (sk-... / gsk_...)", text: binding.apiKey)
+                    } else {
+                        Text("本地离线模型（无需 API Key，确保本机 Ollama 服务运行在 11434 端口即可）")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    HStack {
+                        TextField("Base URL", text: binding.baseURL)
+                        if let defaultURL = preset?.defaultBaseURL, binding.wrappedValue.baseURL != defaultURL {
+                            Button("恢复默认") {
+                                binding.wrappedValue.baseURL = defaultURL
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+
+                    TextField("模型名称", text: binding.model)
+
+                    if let models = preset?.recommendedModels, !models.isEmpty {
+                        VStack(alignment: .leading, spacing: 5) {
+                            Text("推荐常用/低价模型（点击一键填入）：")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 6) {
+                                ForEach(models, id: \.self) { m in
+                                    let active = (binding.wrappedValue.model == m)
+                                    Button {
+                                        binding.wrappedValue.model = m
+                                    } label: {
+                                        Text(m)
+                                            .font(.system(size: 10.5, weight: active ? .semibold : .regular, design: .monospaced))
+                                            .padding(.horizontal, 7)
+                                            .padding(.vertical, 3)
+                                            .background(active ? Color.accentColor.opacity(0.18) : Color.primary.opacity(0.06))
+                                            .foregroundStyle(active ? Color.accentColor : .primary)
+                                            .clipShape(Capsule())
+                                    }
+                                    .buttonStyle(.plain)
+                                }
+                            }
+                        }
+                    }
+
+                    if let tagline = preset?.tagline {
+                        Text(tagline)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+
+                    if let kcErr = settings.keychainSaveError {
+                        Text(kcErr)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+            } header: {
+                Text("多厂商 AI 翻译（支持国内外开源/低价模型与 OpenAI 兼容接口）")
             }
 
             Section("免费免 Key 翻译引擎（并发对照）") {
