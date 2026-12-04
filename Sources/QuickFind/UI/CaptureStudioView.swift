@@ -5,9 +5,6 @@ struct CaptureStudioView: View {
     @ObservedObject var viewModel: CaptureViewModel
 
     @State private var showWatermarkPopover: Bool = false
-    @State private var activeDragStart: CGPoint?
-    @State private var activeDragCurrent: CGPoint?
-    @State private var activeBrushPoints: [CGPoint] = []
     @State private var customColor: Color = .red
 
     private let strokeWidths: [(String, CGFloat)] = [
@@ -69,10 +66,31 @@ struct CaptureStudioView: View {
                 .controlSize(.small)
                 .help("截取当前屏幕全屏（\(viewModel.settings.currentFullCaptureHotkey.label)）")
 
+                Menu {
+                    Button("延时 3 秒 · 局部定格截图（可截下拉菜单）") {
+                        viewModel.startRegionCapture(delaySeconds: 3)
+                    }
+                    Button("延时 3 秒 · 全屏截图（可截下拉菜单）") {
+                        viewModel.startFullscreenCapture(delaySeconds: 3)
+                    }
+                } label: {
+                    Label("延时3秒", systemImage: "timer")
+                        .font(.system(size: 12))
+                }
+                .menuStyle(.borderedButton)
+                .controlSize(.small)
+                .fixedSize()
+                .help("3 秒倒计时后定格屏幕，适合截取展开的下拉菜单或悬停气泡")
+
+                Toggle("截图隐藏自身", isOn: $viewModel.hideMainWindowOnCapture)
+                    .toggleStyle(.checkbox)
+                    .font(.system(size: 11.5))
+                    .help("取消勾选后可直接对 QuickFind 自身窗口截图")
+
                 Button {
                     viewModel.pasteFromClipboard()
                 } label: {
-                    Label("粘贴图片", systemImage: "doc.on.clipboard")
+                    Label("粘贴", systemImage: "doc.on.clipboard")
                         .font(.system(size: 12))
                 }
                 .buttonStyle(.bordered)
@@ -166,8 +184,8 @@ struct CaptureStudioView: View {
 
                     Divider().frame(height: 18)
 
-                    // Color swatches
-                    HStack(spacing: 5) {
+                    // Color swatches (with clean spacing so ColorPicker never overlaps the last dot)
+                    HStack(spacing: 6) {
                         ForEach(RGBA.palette, id: \.self) { swatch in
                             Button {
                                 viewModel.selectedColor = swatch
@@ -175,13 +193,13 @@ struct CaptureStudioView: View {
                             } label: {
                                 Circle()
                                     .fill(swatch.swiftUIColor)
-                                    .frame(width: 16, height: 16)
+                                    .frame(width: 15, height: 15)
                                     .overlay(
                                         Circle()
                                             .stroke(
                                                 viewModel.selectedColor == swatch
                                                     ? Color.accentColor
-                                                    : Color.primary.opacity(0.25),
+                                                    : Color.primary.opacity(0.28),
                                                 lineWidth: viewModel.selectedColor == swatch ? 2.2 : 0.8
                                             )
                                             .padding(viewModel.selectedColor == swatch ? -2 : 0)
@@ -192,7 +210,8 @@ struct CaptureStudioView: View {
 
                         ColorPicker("", selection: $customColor, supportsOpacity: false)
                             .labelsHidden()
-                            .frame(width: 22, height: 22)
+                            .frame(width: 30, height: 22)
+                            .padding(.leading, 4)
                             .onChange(of: customColor) { _, newColor in
                                 viewModel.selectedColor = RGBA.from(nsColor: NSColor(newColor))
                             }
@@ -406,68 +425,21 @@ struct CaptureStudioView: View {
                         in: CGSize(width: max(80, geo.size.width - 28), height: max(80, geo.size.height - 24))
                     )
 
-                    ZStack {
-                        Image(decorative: cgImage, scale: 1.0)
-                            .resizable()
-                            .interpolation(.high)
-                            .frame(width: displaySize.width, height: displaySize.height)
-
-                        // Vector annotations + live drag preview + watermark preview
-                        Canvas { ctx, size in
-                            let strokeScale = max(0.65, min(size.width, size.height) / 650.0)
-
-                            for item in viewModel.annotations {
-                                drawCanvasAnnotation(item, in: &ctx, size: size, strokeScale: strokeScale)
-                            }
-
-                            if let draft = currentDraftAnnotation() {
-                                drawCanvasAnnotation(draft, in: &ctx, size: size, strokeScale: strokeScale)
-                            }
-
-                            if viewModel.watermark.enabled {
-                                drawCanvasWatermark(viewModel.watermark, in: &ctx, size: size, strokeScale: strokeScale)
-                            }
+                    AnnotationCanvasView(
+                        baseImage: cgImage,
+                        annotations: viewModel.annotations,
+                        watermark: viewModel.watermark,
+                        selectedTool: viewModel.selectedTool,
+                        selectedColor: viewModel.selectedColor,
+                        lineWidth: viewModel.lineWidth,
+                        onCommitAnnotation: { item in
+                            viewModel.addAnnotation(item)
+                        },
+                        onPlaceText: { pt in
+                            viewModel.placeTextAnnotation(at: pt)
                         }
-                        .frame(width: displaySize.width, height: displaySize.height)
-                        .contentShape(Rectangle())
-                        .gesture(
-                            DragGesture(minimumDistance: 0)
-                                .onChanged { value in
-                                    let p = clampNormalized(point: value.location, in: displaySize)
-                                    if viewModel.selectedTool == .title {
-                                        return
-                                    }
-                                    if activeDragStart == nil {
-                                        activeDragStart = p
-                                        if viewModel.selectedTool == .brush {
-                                            activeBrushPoints = [p]
-                                        }
-                                    }
-                                    activeDragCurrent = p
-                                    if viewModel.selectedTool == .brush {
-                                        if let last = activeBrushPoints.last {
-                                            let dist = hypot(p.x - last.x, p.y - last.y)
-                                            if dist > 0.0025 {
-                                                activeBrushPoints.append(p)
-                                            }
-                                        } else {
-                                            activeBrushPoints.append(p)
-                                        }
-                                    }
-                                }
-                                .onEnded { value in
-                                    let p = clampNormalized(point: value.location, in: displaySize)
-                                    if viewModel.selectedTool == .title {
-                                        viewModel.placeTextAnnotation(at: p)
-                                    } else if let draft = currentDraftAnnotation() {
-                                        viewModel.addAnnotation(draft)
-                                    }
-                                    activeDragStart = nil
-                                    activeDragCurrent = nil
-                                    activeBrushPoints = []
-                                }
-                        )
-                    }
+                    )
+                    .frame(width: displaySize.width, height: displaySize.height)
                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     .overlay(
                         RoundedRectangle(cornerRadius: 6, style: .continuous)
@@ -791,220 +763,6 @@ struct CaptureStudioView: View {
         guard imageWidth > 0, imageHeight > 0 else { return .zero }
         let scale = min(container.width / imageWidth, container.height / imageHeight, 1.0)
         return CGSize(width: max(1, imageWidth * scale), height: max(1, imageHeight * scale))
-    }
-
-    private func clampNormalized(point: CGPoint, in size: CGSize) -> CGPoint {
-        CGPoint(
-            x: max(0, min(1, point.x / max(1, size.width))),
-            y: max(0, min(1, point.y / max(1, size.height)))
-        )
-    }
-
-    private func currentDraftAnnotation() -> AnnotationItem? {
-        guard let start = activeDragStart, let current = activeDragCurrent else { return nil }
-        switch viewModel.selectedTool {
-        case .brush:
-            guard activeBrushPoints.count >= 2 else { return nil }
-            return .brush(id: UUID(), points: activeBrushPoints, color: viewModel.selectedColor, lineWidth: viewModel.lineWidth)
-        case .circle:
-            return .circle(id: UUID(), start: start, end: current, color: viewModel.selectedColor, lineWidth: viewModel.lineWidth)
-        case .rectangle:
-            return .rectangle(id: UUID(), start: start, end: current, color: viewModel.selectedColor, lineWidth: viewModel.lineWidth)
-        case .arrow:
-            return .arrow(id: UUID(), start: start, end: current, color: viewModel.selectedColor, lineWidth: viewModel.lineWidth)
-        case .mosaic:
-            return .mosaic(id: UUID(), start: start, end: current, blockSize: 14)
-        case .title:
-            return nil
-        }
-    }
-
-    private func drawCanvasAnnotation(
-        _ item: AnnotationItem,
-        in ctx: inout GraphicsContext,
-        size: CGSize,
-        strokeScale: CGFloat
-    ) {
-        func pt(_ p: CGPoint) -> CGPoint {
-            CGPoint(x: p.x * size.width, y: p.y * size.height)
-        }
-        func rect(_ a: CGPoint, _ b: CGPoint) -> CGRect {
-            let p1 = pt(a), p2 = pt(b)
-            return CGRect(x: min(p1.x, p2.x), y: min(p1.y, p2.y), width: abs(p2.x - p1.x), height: abs(p2.y - p1.y))
-        }
-
-        switch item {
-        case .mosaic(_, let start, let end, _):
-            let r = rect(start, end)
-            guard r.width >= 2, r.height >= 2 else { return }
-            // Checkerboard preview for mosaic block (exact CoreImage pixelation runs on export)
-            let cell = max(6, 10 * strokeScale)
-            ctx.drawLayer { layer in
-                layer.clip(to: Path(r))
-                var y = r.minY
-                var row = 0
-                while y < r.maxY {
-                    var x = r.minX
-                    var col = 0
-                    while x < r.maxX {
-                        let tone = ((row + col) % 2 == 0) ? 0.35 : 0.65
-                        layer.fill(
-                            Path(CGRect(x: x, y: y, width: cell, height: cell)),
-                            with: .color(Color(white: tone, opacity: 0.78))
-                        )
-                        x += cell
-                        col += 1
-                    }
-                    y += cell
-                    row += 1
-                }
-            }
-
-        case .brush(_, let points, let color, let lineWidth):
-            guard points.count >= 2 else { return }
-            var path = Path()
-            path.move(to: pt(points[0]))
-            for i in 1..<points.count {
-                let prev = pt(points[i - 1])
-                let curr = pt(points[i])
-                let mid = CGPoint(x: (prev.x + curr.x) * 0.5, y: (prev.y + curr.y) * 0.5)
-                path.addQuadCurve(to: mid, control: prev)
-            }
-            if let last = points.last {
-                path.addLine(to: pt(last))
-            }
-            ctx.stroke(
-                path,
-                with: .color(color.swiftUIColor),
-                style: StrokeStyle(lineWidth: max(1.5, lineWidth * strokeScale), lineCap: .round, lineJoin: .round)
-            )
-
-        case .circle(_, let start, let end, let color, let lineWidth):
-            let r = rect(start, end)
-            guard r.width >= 2, r.height >= 2 else { return }
-            ctx.stroke(
-                Path(ellipseIn: r),
-                with: .color(color.swiftUIColor),
-                lineWidth: max(1.5, lineWidth * strokeScale)
-            )
-
-        case .rectangle(_, let start, let end, let color, let lineWidth):
-            let r = rect(start, end)
-            guard r.width >= 2, r.height >= 2 else { return }
-            ctx.stroke(
-                Path(roundedRect: r, cornerRadius: min(5, min(r.width, r.height) * 0.12)),
-                with: .color(color.swiftUIColor),
-                lineWidth: max(1.5, lineWidth * strokeScale)
-            )
-
-        case .arrow(_, let start, let end, let color, let lineWidth):
-            let p1 = pt(start)
-            let p2 = pt(end)
-            let dx = p2.x - p1.x
-            let dy = p2.y - p1.y
-            let length = hypot(dx, dy)
-            guard length >= 4 else { return }
-
-            let lw = max(1.8, lineWidth * strokeScale)
-            let headLen = min(length * 0.45, max(14 * strokeScale, lw * 4.0))
-            let headHalfW = headLen * 0.52
-            let angle = atan2(dy, dx)
-            let shaftEnd = CGPoint(
-                x: p2.x - cos(angle) * (headLen * 0.72),
-                y: p2.y - sin(angle) * (headLen * 0.72)
-            )
-
-            var shaft = Path()
-            shaft.move(to: p1)
-            shaft.addLine(to: shaftEnd)
-            ctx.stroke(shaft, with: .color(color.swiftUIColor), style: StrokeStyle(lineWidth: lw, lineCap: .round))
-
-            var head = Path()
-            head.move(to: p2)
-            head.addLine(to: CGPoint(
-                x: p2.x - headLen * cos(angle) + headHalfW * sin(angle),
-                y: p2.y - headLen * sin(angle) - headHalfW * cos(angle)
-            ))
-            head.addLine(to: CGPoint(
-                x: p2.x - headLen * cos(angle) - headHalfW * sin(angle),
-                y: p2.y - headLen * sin(angle) + headHalfW * cos(angle)
-            ))
-            head.closeSubpath()
-            ctx.fill(head, with: .color(color.swiftUIColor))
-
-        case .text(_, let origin, let text, let color, let fontSize, let isBannerTitle, let hasBackground):
-            let scaledFont = max(11, fontSize * strokeScale)
-            let resolved = ctx.resolve(
-                Text(text)
-                    .font(.system(size: scaledFont, weight: isBannerTitle ? .bold : .semibold))
-                    .foregroundColor(color.swiftUIColor)
-            )
-            let textSize = resolved.measure(in: CGSize(width: size.width * 0.85, height: size.height * 0.4))
-            let padX = isBannerTitle ? scaledFont * 0.75 : scaledFont * 0.4
-            let padY = isBannerTitle ? scaledFont * 0.35 : scaledFont * 0.22
-            let boxW = isBannerTitle ? max(textSize.width + padX * 2, size.width * 0.42) : (textSize.width + padX * 2)
-            let boxH = textSize.height + padY * 2
-
-            let center = pt(origin)
-            let boxX = isBannerTitle
-                ? (size.width - boxW) * 0.5
-                : max(6, min(size.width - boxW - 6, center.x))
-            let boxY = max(6, min(size.height - boxH - 6, center.y - boxH * 0.5))
-            let boxRect = CGRect(x: boxX, y: boxY, width: boxW, height: boxH)
-
-            if hasBackground {
-                let isDarkText = (color.r * 0.299 + color.g * 0.587 + color.b * 0.114) < 0.45
-                let bg = isDarkText ? Color.white.opacity(0.88) : Color.black.opacity(0.76)
-                ctx.fill(Path(roundedRect: boxRect, cornerRadius: 8), with: .color(bg))
-            }
-            ctx.draw(resolved, at: CGPoint(x: boxRect.midX, y: boxRect.midY), anchor: .center)
-        }
-    }
-
-    private func drawCanvasWatermark(
-        _ wm: WatermarkConfig,
-        in ctx: inout GraphicsContext,
-        size: CGSize,
-        strokeScale: CGFloat
-    ) {
-        let trimmed = wm.text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return }
-        let scaledFont = max(11, wm.fontSize * strokeScale)
-        let resolved = ctx.resolve(
-            Text(trimmed)
-                .font(.system(size: scaledFont, weight: .semibold))
-                .foregroundColor(wm.color.swiftUIColor.opacity(wm.opacity))
-        )
-        let sz = resolved.measure(in: size)
-        let margin = max(12, scaledFont * 0.8)
-
-        switch wm.layout {
-        case .bottomRight:
-            ctx.draw(resolved, at: CGPoint(x: size.width - margin, y: size.height - margin), anchor: .bottomTrailing)
-        case .bottomLeft:
-            ctx.draw(resolved, at: CGPoint(x: margin, y: size.height - margin), anchor: .bottomLeading)
-        case .topRight:
-            ctx.draw(resolved, at: CGPoint(x: size.width - margin, y: margin), anchor: .topTrailing)
-        case .center:
-            ctx.draw(resolved, at: CGPoint(x: size.width * 0.5, y: size.height * 0.5), anchor: .center)
-        case .tiled:
-            ctx.drawLayer { layer in
-                layer.translateBy(x: size.width * 0.5, y: size.height * 0.5)
-                layer.rotate(by: .degrees(-24))
-                let stepX = max(sz.width + scaledFont * 3.0, 140 * strokeScale)
-                let stepY = max(sz.height + scaledFont * 2.8, 100 * strokeScale)
-                let diag = hypot(size.width, size.height)
-                var y = -diag * 0.6
-                while y < diag * 0.6 {
-                    var x = -diag * 0.6
-                    while x < diag * 0.6 {
-                        layer.draw(resolved, at: CGPoint(x: x, y: y), anchor: .center)
-                        x += stepX
-                    }
-                    y += stepY
-                }
-            }
-        }
     }
 
     private func abbreviateHome(_ path: String) -> String {

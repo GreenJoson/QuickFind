@@ -65,56 +65,60 @@ struct MainWorkspaceView: View {
     private var sidebar: some View {
         let collapsed = workspace.isSidebarCollapsed
         return VStack(spacing: 0) {
-            // Top Brand & Window Controls
-            HStack(spacing: 8) {
-                if !collapsed {
-                    HStack(spacing: 6) {
-                        ZStack {
-                            RoundedRectangle(cornerRadius: 6, style: .continuous)
-                                .fill(Color.accentColor.opacity(0.18))
-                                .frame(width: 24, height: 24)
-                            Image(systemName: "magnifyingglass")
-                                .font(.system(size: 11.5, weight: .bold))
-                                .foregroundStyle(Color.accentColor)
+            // Top Brand & Window Controls (draggable region for moving window even on Studio tabs)
+            ZStack {
+                WindowDragHandle()
+                HStack(spacing: 8) {
+                    if !collapsed {
+                        HStack(spacing: 6) {
+                            ZStack {
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .fill(Color.accentColor.opacity(0.18))
+                                    .frame(width: 24, height: 24)
+                                Image(systemName: "magnifyingglass")
+                                    .font(.system(size: 11.5, weight: .bold))
+                                    .foregroundStyle(Color.accentColor)
+                            }
+                            Text("QuickFind")
+                                .font(.system(size: 13.5, weight: .bold))
+                                .lineLimit(1)
                         }
-                        Text("QuickFind")
-                            .font(.system(size: 13.5, weight: .bold))
-                            .lineLimit(1)
+                        Spacer(minLength: 4)
                     }
-                    Spacer(minLength: 4)
-                }
 
-                Button {
-                    workspace.toggleSidebar()
-                } label: {
-                    Image(systemName: "sidebar.left")
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(.secondary)
-                        .frame(width: 26, height: 26)
-                        .background(Color.primary.opacity(0.05))
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
-                }
-                .buttonStyle(.plain)
-                .help(collapsed ? "展开侧边栏 (⌘\\)" : "折叠侧边栏 (⌘\\)")
-
-                if !collapsed {
                     Button {
-                        workspace.onRequestHideWindow?()
+                        workspace.toggleSidebar()
                     } label: {
-                        Image(systemName: "xmark")
-                            .font(.system(size: 10.5, weight: .semibold))
+                        Image(systemName: "sidebar.left")
+                            .font(.system(size: 13, weight: .medium))
                             .foregroundStyle(.secondary)
-                            .frame(width: 24, height: 24)
+                            .frame(width: 26, height: 26)
                             .background(Color.primary.opacity(0.05))
                             .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                     }
                     .buttonStyle(.plain)
-                    .help("隐藏窗口")
+                    .help(collapsed ? "展开侧边栏 (⌘\\)" : "折叠侧边栏 (⌘\\)")
+
+                    if !collapsed {
+                        Button {
+                            workspace.onRequestHideWindow?()
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10.5, weight: .semibold))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 24, height: 24)
+                                .background(Color.primary.opacity(0.05))
+                                .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        }
+                        .buttonStyle(.plain)
+                        .help("隐藏窗口")
+                    }
                 }
+                .padding(.horizontal, collapsed ? 10 : 12)
+                .padding(.top, 12)
+                .padding(.bottom, 10)
             }
-            .padding(.horizontal, collapsed ? 10 : 12)
-            .padding(.top, 12)
-            .padding(.bottom, 10)
+            .frame(height: 48)
 
             Divider().opacity(0.45)
 
@@ -329,5 +333,21 @@ struct MainWorkspaceView: View {
             return String(format: "%.0fK", Double(count) / 1_000.0)
         }
         return "\(count)"
+    }
+}
+
+/// Native AppKit drag region so users can smoothly drag the window by its sidebar header
+/// even on Studio tabs where `isMovableByWindowBackground` is disabled to protect canvas drawing.
+private struct WindowDragHandle: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        WindowDragNSView()
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
+}
+
+private final class WindowDragNSView: NSView {
+    override func mouseDown(with event: NSEvent) {
+        window?.performDrag(with: event)
     }
 }

@@ -63,8 +63,10 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
         shouldAutoDismissOnResignKey = tab.autoDismissesOnResignKey
         preferredSize = tab.preferredWindowSize
 
-        // Quick Spotlight tabs float above fullscreen apps; Studio tabs use normal level so Save/Open/Color panels stay on top
+        // Quick Spotlight tabs float above fullscreen apps and allow background dragging;
+        // Studio tabs use normal level & disable background drag so drawing/trimming NEVER moves the window!
         self.level = tab.autoDismissesOnResignKey ? .popUpMenu : .normal
+        self.isMovableByWindowBackground = tab.autoDismissesOnResignKey
 
         guard isVisible else { return }
         resizeKeepingCentered(to: tab.preferredWindowSize, animate: animateResize)
@@ -75,6 +77,7 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
             shouldAutoDismissOnResignKey = tab.autoDismissesOnResignKey
             preferredSize = tab.preferredWindowSize
             self.level = tab.autoDismissesOnResignKey ? .popUpMenu : .normal
+            self.isMovableByWindowBackground = tab.autoDismissesOnResignKey
         }
 
         if let front = NSWorkspace.shared.frontmostApplication,

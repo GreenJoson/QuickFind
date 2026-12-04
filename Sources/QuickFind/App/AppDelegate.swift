@@ -289,6 +289,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         fullItem.target = self
         menu.addItem(fullItem)
 
+        let delayRegionItem = NSMenuItem(title: "延时 3 秒局部截图（可截下拉菜单）", action: #selector(menuDelayedRegionCapture), keyEquivalent: "")
+        delayRegionItem.target = self
+        menu.addItem(delayRegionItem)
+
         let captureStudioItem = NSMenuItem(title: "打开截图与标注工作室", action: #selector(menuOpenCaptureStudio), keyEquivalent: "")
         captureStudioItem.target = self
         menu.addItem(captureStudioItem)
@@ -389,6 +393,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func menuOpenTranslate() { presentTab(.translate) }
     @objc private func menuRegionCapture() { captureViewModel.startRegionCapture() }
     @objc private func menuFullCapture() { captureViewModel.startFullscreenCapture() }
+    @objc private func menuDelayedRegionCapture() { captureViewModel.startRegionCapture(delaySeconds: 3) }
     @objc private func menuOpenCaptureStudio() { presentTab(.capture) }
     @objc private func menuToggleScreenRecord() { recorderViewModel.toggleRecording() }
     @objc private func menuRegionRecord() { recorderViewModel.startRegionRecording() }

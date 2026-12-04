@@ -90,7 +90,61 @@ public enum ScreenCaptureService {
         }
     }
 
-    /// Captures a specific region previously chosen via `RegionSelectionOverlayController`.
+    /// Captures a freeze-frame snapshot of every connected display BEFORE any selection overlay appears,
+    /// so open dropdown menus, hover tooltips, and animations stay frozen for pixel-accurate cropping!
+    public static func captureAllDisplayFreezeFrames(excludingWindowNumbers: [Int] = []) async throws -> [CGDirectDisplayID: CGImage] {
+        let content: SCShareableContent
+        do {
+            content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        } catch {
+            _ = hasScreenRecordingPermission(promptIfNeeded: true)
+            throw ScreenCaptureError.permissionDenied
+        }
+
+        let excludedSet = Set(excludingWindowNumbers)
+        let excludedWindows = content.windows.filter { excludedSet.contains(Int($0.windowID)) }
+
+        var frames: [CGDirectDisplayID: CGImage] = [:]
+        for screen in NSScreen.screens {
+            guard let dID = displayID(for: screen),
+                  let scDisplay = content.displays.first(where: { $0.displayID == dID }) else {
+                continue
+            }
+            let filter = SCContentFilter(display: scDisplay, excludingWindows: excludedWindows)
+            let scale = screen.backingScaleFactor
+            let config = SCStreamConfiguration()
+            config.width = max(1, Int(round(CGFloat(scDisplay.width) * scale)))
+            config.height = max(1, Int(round(CGFloat(scDisplay.height) * scale)))
+            config.scalesToFit = false
+            config.showsCursor = false
+
+            if let img = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) {
+                frames[dID] = img
+            }
+        }
+
+        if frames.isEmpty {
+            throw ScreenCaptureError.displayNotFound
+        }
+        return frames
+    }
+
+    /// Crops the selected region directly from a previously captured display freeze-frame CGImage.
+    public static func cropFreezeFrame(_ freezeImage: CGImage, region: SelectedScreenRegion) -> CGImage? {
+        let scale = region.backingScaleFactor
+        let r = region.displayLocalRectTopLeft
+        let pixelRect = CGRect(
+            x: max(0, floor(r.minX * scale)),
+            y: max(0, floor(r.minY * scale)),
+            width: max(2, ceil(r.width * scale)),
+            height: max(2, ceil(r.height * scale))
+        ).intersection(CGRect(x: 0, y: 0, width: freezeImage.width, height: freezeImage.height))
+
+        guard !pixelRect.isNull, pixelRect.width >= 2, pixelRect.height >= 2 else { return nil }
+        return freezeImage.cropping(to: pixelRect)
+    }
+
+    /// Captures a specific region directly on demand (fallback when no freeze frame is available).
     public static func captureRegion(_ region: SelectedScreenRegion, excludingWindowNumbers: [Int] = []) async throws -> CGImage {
         let content: SCShareableContent
         do {
@@ -130,7 +184,7 @@ public enum ScreenCaptureService {
     }
 }
 
-// MARK: - Full-Screen Crosshair Region Selector (Shared by Screenshot & Region Recording)
+// MARK: - Full-Screen Crosshair Region Selector (Freeze-Frame for Screenshot, Live for Region Recording)
 
 @MainActor
 public final class RegionSelectionOverlayController {
@@ -140,7 +194,11 @@ public final class RegionSelectionOverlayController {
 
     public init() {}
 
-    public func beginSelection(hint: String, completion: @escaping (SelectedScreenRegion?) -> Void) {
+    public func beginSelection(
+        hint: String,
+        freezeFrames: [CGDirectDisplayID: CGImage]? = nil,
+        completion: @escaping (SelectedScreenRegion?) -> Void
+    ) {
         cleanup()
         self.completion = completion
 
@@ -148,15 +206,18 @@ public final class RegionSelectionOverlayController {
         NSApp.activate(ignoringOtherApps: true)
 
         for screen in NSScreen.screens {
-            let win = SelectionOverlayWindow(screen: screen, hint: hint) { [weak self] localRectBottomLeft in
+            let dID = ScreenCaptureService.displayID(for: screen)
+            let freezeImage = dID.flatMap { freezeFrames?[$0] }
+
+            let win = SelectionOverlayWindow(screen: screen, hint: hint, freezeImage: freezeImage) { [weak self] localRectBottomLeft in
                 guard let self = self else { return }
                 guard let rect = localRectBottomLeft, rect.width >= 6, rect.height >= 6,
-                      let displayID = ScreenCaptureService.displayID(for: screen) else {
+                      let displayID = dID else {
                     self.finish(with: nil)
                     return
                 }
 
-                // Convert screen-local bottom-left rect -> top-left display-local rect for SCStreamConfiguration.sourceRect
+                // Convert screen-local bottom-left rect -> top-left display-local rect
                 let topLeftY = screen.frame.height - rect.maxY
                 let topLeftRect = CGRect(
                     x: rect.minX,
@@ -199,8 +260,7 @@ public final class RegionSelectionOverlayController {
         let cb = completion
         completion = nil
         cleanup()
-        // Wait briefly so macOS compositor removes the overlay window before ScreenCaptureKit takes the frame
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.08) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
             cb?(region)
         }
     }
@@ -222,6 +282,7 @@ private final class SelectionOverlayWindow: NSWindow {
     init(
         screen: NSScreen,
         hint: String,
+        freezeImage: CGImage?,
         onSelected: @escaping (CGRect?) -> Void,
         onCancel: @escaping () -> Void
     ) {
@@ -235,7 +296,7 @@ private final class SelectionOverlayWindow: NSWindow {
         self.level = .screenSaver
         self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
         self.backgroundColor = .clear
-        self.isOpaque = false
+        self.isOpaque = (freezeImage != nil)
         self.hasShadow = false
         self.ignoresMouseEvents = false
         self.acceptsMouseMovedEvents = true
@@ -245,6 +306,7 @@ private final class SelectionOverlayWindow: NSWindow {
             frame: NSRect(origin: .zero, size: screen.frame.size),
             backingScale: screen.backingScaleFactor,
             hint: hint,
+            freezeImage: freezeImage,
             onSelected: onSelected,
             onCancel: onCancel
         )
@@ -258,6 +320,7 @@ private final class SelectionOverlayWindow: NSWindow {
 private final class SelectionOverlayView: NSView {
     private let backingScale: CGFloat
     private let hint: String
+    private let freezeImage: CGImage?
     private let onSelected: (CGRect?) -> Void
     private let onCancel: () -> Void
 
@@ -269,11 +332,13 @@ private final class SelectionOverlayView: NSView {
         frame: NSRect,
         backingScale: CGFloat,
         hint: String,
+        freezeImage: CGImage?,
         onSelected: @escaping (CGRect?) -> Void,
         onCancel: @escaping () -> Void
     ) {
         self.backingScale = backingScale
         self.hint = hint
+        self.freezeImage = freezeImage
         self.onSelected = onSelected
         self.onCancel = onCancel
         super.init(frame: frame)
@@ -330,18 +395,32 @@ private final class SelectionOverlayView: NSView {
     }
 
     override func draw(_ dirtyRect: NSRect) {
-        NSColor.black.withAlphaComponent(0.32).setFill()
+        // 1. If freeze-frame is present, paint frozen display first so menus/tooltips stay visible!
+        if let freeze = freezeImage, let ctx = NSGraphicsContext.current?.cgContext {
+            ctx.draw(freeze, in: bounds)
+        }
+
+        // 2. Dim scrim
+        NSColor.black.withAlphaComponent(0.34).setFill()
         bounds.fill()
 
         if let start = dragStart, let current = dragCurrent {
             let sel = normalizedRect(from: start, to: current)
             if sel.width >= 2 && sel.height >= 2 {
-                NSGraphicsContext.saveGraphicsState()
-                NSColor.clear.setFill()
-                sel.fill(using: .copy)
-                NSGraphicsContext.restoreGraphicsState()
+                // 3. Reveal bright un-dimmed cutout
+                if let freeze = freezeImage, let ctx = NSGraphicsContext.current?.cgContext {
+                    ctx.saveGState()
+                    ctx.clip(to: sel)
+                    ctx.draw(freeze, in: bounds)
+                    ctx.restoreGState()
+                } else {
+                    NSGraphicsContext.saveGraphicsState()
+                    NSColor.clear.setFill()
+                    sel.fill(using: .copy)
+                    NSGraphicsContext.restoreGraphicsState()
+                }
 
-                // Crisp accent border around selection
+                // Crisp accent border
                 NSColor.systemBlue.setStroke()
                 let border = NSBezierPath(rect: sel.insetBy(dx: 0.5, dy: 0.5))
                 border.lineWidth = 1.8
@@ -361,11 +440,9 @@ private final class SelectionOverlayView: NSView {
                 // Live pixel size badge
                 let pxW = Int(round(sel.width * backingScale))
                 let pxH = Int(round(sel.height * backingScale))
-                let badge = "\(pxW) × \(pxH) px"
-                drawBadge(text: badge, near: NSPoint(x: sel.minX, y: sel.maxY + 8))
+                drawBadge(text: "\(pxW) × \(pxH) px", near: NSPoint(x: sel.minX, y: sel.maxY + 8))
             }
         } else {
-            // Subtle crosshair guide lines before dragging
             if let hp = hoverPoint {
                 NSColor.white.withAlphaComponent(0.35).setStroke()
                 let guides = NSBezierPath()
@@ -377,7 +454,6 @@ private final class SelectionOverlayView: NSView {
                 guides.stroke()
             }
 
-            // Center-top floating prompt pill
             let pillText = "\(hint) · Esc / 右键取消"
             drawBadge(text: pillText, centeredAt: NSPoint(x: bounds.midX, y: bounds.maxY - 64))
         }
@@ -429,5 +505,84 @@ private final class SelectionOverlayView: NSView {
         NSColor(calibratedWhite: 0.08, alpha: 0.82).setFill()
         NSBezierPath(roundedRect: rect, xRadius: 10, yRadius: 10).fill()
         str.draw(at: NSPoint(x: rect.minX + padX, y: rect.minY + padY))
+    }
+}
+
+// MARK: - Non-Activating Floating Countdown Pill (for 3s Delayed Capture of Open Menus!)
+
+@MainActor
+public final class CaptureCountdownHUD {
+    private var window: NSWindow?
+    private var label: NSTextField?
+    private var countdownTask: Task<Void, Never>?
+
+    public init() {}
+
+    public var windowNumber: Int? { window?.windowNumber }
+
+    public func runCountdown(seconds: Int, completion: @escaping @MainActor () -> Void) {
+        cancel()
+        let screen = NSScreen.screens.first(where: { NSMouseInRect(NSEvent.mouseLocation, $0.frame, false) }) ?? NSScreen.main
+        let size = NSSize(width: 240, height: 42)
+        let originX = (screen?.visibleFrame.midX ?? 600) - size.width * 0.5
+        let originY = (screen?.visibleFrame.maxY ?? 800) - size.height - 20
+
+        let win = NSWindow(
+            contentRect: NSRect(x: originX, y: originY, width: size.width, height: size.height),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        win.level = .statusBar
+        win.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        win.backgroundColor = .clear
+        win.isOpaque = false
+        win.hasShadow = true
+        win.ignoresMouseEvents = true // Never steals focus or closes menus while counting down!
+        win.isReleasedWhenClosed = false
+
+        let container = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
+        container.material = .hudWindow
+        container.state = .active
+        container.blendingMode = .behindWindow
+        container.wantsLayer = true
+        container.layer?.cornerRadius = 21
+        container.layer?.masksToBounds = true
+        container.layer?.borderWidth = 1
+        container.layer?.borderColor = NSColor.white.withAlphaComponent(0.2).cgColor
+
+        let tf = NSTextField(labelWithString: "延时截图倒计时：\(seconds) 秒…")
+        tf.alignment = .center
+        tf.font = NSFont.monospacedDigitSystemFont(ofSize: 13, weight: .semibold)
+        tf.textColor = .labelColor
+        tf.frame = NSRect(x: 10, y: 11, width: size.width - 20, height: 20)
+        container.addSubview(tf)
+
+        win.contentView = container
+        win.orderFrontRegardless()
+        self.window = win
+        self.label = tf
+
+        countdownTask = Task { @MainActor [weak self] in
+            for remaining in stride(from: seconds, through: 1, by: -1) {
+                guard !Task.isCancelled else { return }
+                self?.label?.stringValue = "延时截图倒计时：\(remaining) 秒…"
+                try? await Task.sleep(nanoseconds: 1_000_000_000)
+            }
+            guard !Task.isCancelled else { return }
+            self?.cancel()
+            // Brief frame delay so the countdown pill vanishes before freeze-frame capture
+            try? await Task.sleep(nanoseconds: 70_000_000)
+            guard !Task.isCancelled else { return }
+            completion()
+        }
+    }
+
+    public func cancel() {
+        countdownTask?.cancel()
+        countdownTask = nil
+        window?.orderOut(nil)
+        window = nil
+        label = nil
     }
 }

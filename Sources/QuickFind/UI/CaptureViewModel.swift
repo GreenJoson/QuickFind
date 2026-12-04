@@ -56,6 +56,11 @@ public final class CaptureViewModel: ObservableObject {
             scheduleSizeEstimate()
         }
     }
+    @Published public var hideMainWindowOnCapture: Bool {
+        didSet {
+            settings.captureHideMainWindow = hideMainWindowOnCapture
+        }
+    }
 
     // Live Feedback & Size Estimates
     @Published public private(set) var originalByteEstimate: Int?
@@ -71,6 +76,7 @@ public final class CaptureViewModel: ObservableObject {
     public var excludedWindowNumbersProvider: (() -> [Int])?
 
     private let overlayController = RegionSelectionOverlayController()
+    private let countdownHUD = CaptureCountdownHUD()
     private var sizeEstimateTask: Task<Void, Never>?
     private var statusToastTask: Task<Void, Never>?
 
@@ -81,6 +87,7 @@ public final class CaptureViewModel: ObservableObject {
         self.compressionMode = s.captureCompressionEnabled ? .compressed : .original
         self.compressionQuality = s.captureCompressionQuality
         self.compressionScale = s.captureCompressionScale
+        self.hideMainWindowOnCapture = s.captureHideMainWindow
         self.watermark = WatermarkConfig(
             enabled: false,
             text: s.captureWatermarkText.isEmpty ? "QuickFind" : s.captureWatermarkText,
@@ -109,49 +116,94 @@ public final class CaptureViewModel: ObservableObject {
 
     // MARK: - Capture Flows
 
-    public func startRegionCapture() {
+    public func startRegionCapture(delaySeconds: Int = 0) {
         errorMessage = nil
-        onHideMainWindowForCapture?()
+        let shouldHide = hideMainWindowOnCapture
+        if shouldHide {
+            onHideMainWindowForCapture?()
+        }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.14) { [weak self] in
+        let performFreezeAndSelect: @MainActor () -> Void = { [weak self] in
             guard let self = self else { return }
-            self.overlayController.beginSelection(hint: "拖拽框选局部截图区域") { [weak self] region in
+            Task { @MainActor [weak self] in
                 guard let self = self else { return }
-                guard let region = region else {
+                let excluded = shouldHide ? (self.excludedWindowNumbersProvider?() ?? []) : []
+                // Grab freeze-frame snapshots FIRST so menus/popovers/hover tooltips stay frozen!
+                let freezeFrames: [CGDirectDisplayID: CGImage]?
+                do {
+                    freezeFrames = try await ScreenCaptureService.captureAllDisplayFreezeFrames(excludingWindowNumbers: excluded)
+                } catch {
+                    self.errorMessage = error.localizedDescription
                     self.onShowCaptureTab?()
                     return
                 }
-                Task { @MainActor [weak self] in
+
+                self.overlayController.beginSelection(
+                    hint: "拖拽框选局部截图区域（画面已定格）",
+                    freezeFrames: freezeFrames
+                ) { [weak self] region in
                     guard let self = self else { return }
-                    do {
-                        let excluded = self.excludedWindowNumbersProvider?() ?? []
-                        let img = try await ScreenCaptureService.captureRegion(region, excludingWindowNumbers: excluded)
-                        self.acceptCapturedImage(img, title: "局部截图")
-                    } catch {
-                        self.errorMessage = error.localizedDescription
+                    guard let region = region else {
                         self.onShowCaptureTab?()
+                        return
+                    }
+                    if let frozen = freezeFrames?[region.displayID],
+                       let cropped = ScreenCaptureService.cropFreezeFrame(frozen, region: region) {
+                        self.acceptCapturedImage(cropped, title: "局部截图")
+                        return
+                    }
+                    Task { @MainActor [weak self] in
+                        guard let self = self else { return }
+                        do {
+                            let img = try await ScreenCaptureService.captureRegion(region, excludingWindowNumbers: excluded)
+                            self.acceptCapturedImage(img, title: "局部截图")
+                        } catch {
+                            self.errorMessage = error.localizedDescription
+                            self.onShowCaptureTab?()
+                        }
                     }
                 }
             }
         }
+
+        if delaySeconds > 0 {
+            countdownHUD.runCountdown(seconds: delaySeconds, completion: performFreezeAndSelect)
+        } else {
+            let waitSec: Double = shouldHide ? 0.14 : 0.02
+            DispatchQueue.main.asyncAfter(deadline: .now() + waitSec) {
+                performFreezeAndSelect()
+            }
+        }
     }
 
-    public func startFullscreenCapture() {
+    public func startFullscreenCapture(delaySeconds: Int = 0) {
         errorMessage = nil
-        onHideMainWindowForCapture?()
+        let shouldHide = hideMainWindowOnCapture
+        if shouldHide {
+            onHideMainWindowForCapture?()
+        }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.18) { [weak self] in
+        let performCapture: @MainActor () -> Void = { [weak self] in
             guard let self = self else { return }
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 do {
-                    let excluded = self.excludedWindowNumbersProvider?() ?? []
+                    let excluded = shouldHide ? (self.excludedWindowNumbersProvider?() ?? []) : []
                     let img = try await ScreenCaptureService.captureFullscreen(excludingWindowNumbers: excluded)
                     self.acceptCapturedImage(img, title: "全屏截图")
                 } catch {
                     self.errorMessage = error.localizedDescription
                     self.onShowCaptureTab?()
                 }
+            }
+        }
+
+        if delaySeconds > 0 {
+            countdownHUD.runCountdown(seconds: delaySeconds, completion: performCapture)
+        } else {
+            let waitSec: Double = shouldHide ? 0.16 : 0.02
+            DispatchQueue.main.asyncAfter(deadline: .now() + waitSec) {
+                performCapture()
             }
         }
     }
