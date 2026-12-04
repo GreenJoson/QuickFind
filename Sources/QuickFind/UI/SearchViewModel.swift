@@ -57,6 +57,7 @@ public final class SearchViewModel: ObservableObject {
     private var translationTask: Task<Void, Never>?
     private var translationGeneration: UInt64 = 0
     private var isSearchInFlight: Bool = false
+    private var matchesBelongToQuery: String = ""
     private var lastAutoRefreshTime: CFAbsoluteTime = 0
 
     public init(fileIndex: FileIndex, settings: AppSettings? = nil) {
@@ -109,6 +110,11 @@ public final class SearchViewModel: ObservableObject {
     }
 
     public var selectedEntry: FileEntry? {
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+        // Never allow file actions (open / ⌘Delete) to act on stale matches from a previous query!
+        if !trimmed.isEmpty && matchesBelongToQuery != query {
+            return nil
+        }
         let list = displayedEntries
         guard !list.isEmpty, selectedIndex >= 0, selectedIndex < list.count else {
             return nil
@@ -120,6 +126,7 @@ public final class SearchViewModel: ObservableObject {
         if isEffectivelyTranslating {
             scheduleTranslation(immediate: false)
         } else {
+            translationGeneration &+= 1
             translationTask?.cancel()
             isTranslating = false
             translationResults = []
@@ -134,6 +141,7 @@ public final class SearchViewModel: ObservableObject {
     }
 
     public func scheduleTranslation(immediate: Bool) {
+        translationGeneration &+= 1
         translationTask?.cancel()
         let payload = translationInputText
 
@@ -143,7 +151,6 @@ public final class SearchViewModel: ObservableObject {
             return
         }
 
-        translationGeneration &+= 1
         let gen = translationGeneration
         let target = translationTarget
         let config = settings.snapshotTranslationConfig()
@@ -165,7 +172,10 @@ public final class SearchViewModel: ObservableObject {
                 config: config
             ) { [weak self] result in
                 Task { @MainActor [weak self] in
-                    guard let self = self, self.translationGeneration == gen else { return }
+                    guard let self = self,
+                          self.translationGeneration == gen,
+                          self.isEffectivelyTranslating,
+                          self.translationInputText == payload else { return }
                     var updated = self.translationResults.filter { $0.engine != result.engine }
                     updated.append(result)
                     updated.sort { lhs, rhs in
@@ -238,6 +248,7 @@ public final class SearchViewModel: ObservableObject {
 
         if currentQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             isSearchInFlight = false
+            matchesBelongToQuery = ""
             matches = []
             totalMatches = 0
             elapsedMs = 0
@@ -248,11 +259,15 @@ public final class SearchViewModel: ObservableObject {
         }
 
         isSearchInFlight = true
+        if matchesBelongToQuery != currentQuery {
+            selectedIndex = 0
+        }
         fileIndex.search(query: currentQuery, options: currentOptions, limit: limit) { [weak self] outcome in
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 guard self.query == currentQuery, self.options == currentOptions else { return }
                 self.isSearchInFlight = false
+                self.matchesBelongToQuery = currentQuery
                 self.matches = outcome.matches
                 self.totalMatches = outcome.totalMatches
                 self.elapsedMs = outcome.elapsedMs

@@ -243,19 +243,25 @@ public struct CaptureHistoryItem: Identifiable {
     public let createdAt: Date
     public let title: String
     public var savedURL: URL?
+    public var annotations: [AnnotationItem]
+    public var redoStack: [AnnotationItem]
 
     public init(
         id: UUID = UUID(),
         baseImage: CGImage,
         createdAt: Date = Date(),
         title: String,
-        savedURL: URL? = nil
+        savedURL: URL? = nil,
+        annotations: [AnnotationItem] = [],
+        redoStack: [AnnotationItem] = []
     ) {
         self.id = id
         self.baseImage = baseImage
         self.createdAt = createdAt
         self.title = title
         self.savedURL = savedURL
+        self.annotations = annotations
+        self.redoStack = redoStack
     }
 
     public var pixelWidth: Int { baseImage.width }

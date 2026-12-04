@@ -162,8 +162,11 @@ public final class CleanerViewModel: ObservableObject {
             let summary = DiskCleanerEngine.shared.executeClean(targets: targets, permanent: perm)
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
+                let removedSet = Set(summary.removedPaths)
                 self.fileIndex.removePathsImmediately(summary.removedPaths)
-                self.junkItems.removeAll { chosenIds.contains($0.id) }
+                self.junkItems.removeAll { item in
+                    chosenIds.contains(item.id) && item.matchedPaths.allSatisfy { removedSet.contains(($0 as NSString).standardizingPath) }
+                }
                 self.isCleaning = false
                 self.refreshDiskSpace()
                 if summary.errors.isEmpty {
@@ -259,8 +262,9 @@ public final class CleanerViewModel: ObservableObject {
 
             let summary = DiskCleanerEngine.shared.executeClean(targets: targets, permanent: perm)
 
+            let appBundleStillExists = !keepAppBundle && FileManager.default.fileExists(atPath: app.appPath)
             // Re-measure ONLY this single app (~1 ms) instead of rescanning all installed apps!
-            let refreshedResiduals: [AppResidualItem] = keepAppBundle
+            let refreshedResiduals: [AppResidualItem] = (keepAppBundle || appBundleStillExists)
                 ? DiskCleanerEngine.shared.discoverAppResiduals(
                     appPath: app.appPath,
                     appName: app.name,
@@ -278,7 +282,13 @@ public final class CleanerViewModel: ObservableObject {
                     if let idx = self.installedApps.firstIndex(where: { $0.id == appId }) {
                         self.installedApps[idx].residuals = refreshedResiduals
                     }
-                    self.statusMessage = "已重置 \(app.name) 的缓存与数据（释放 \(CleanerByteFormatter.string(summary.freedBytes))）"
+                    let errSuffix = summary.errors.isEmpty ? "" : "（部分跳过：\(summary.errors.first ?? "")）"
+                    self.statusMessage = "已重置 \(app.name) 的缓存与数据（释放 \(CleanerByteFormatter.string(summary.freedBytes))）\(errSuffix)"
+                } else if appBundleStillExists {
+                    if let idx = self.installedApps.firstIndex(where: { $0.id == appId }) {
+                        self.installedApps[idx].residuals = refreshedResiduals
+                    }
+                    self.statusMessage = "卸载 \(app.name) 未完全成功：应用本体未能删除（\(summary.errors.first ?? "权限不足")）"
                 } else {
                     self.installedApps.removeAll { $0.id == appId }
                     self.selectedAppId = self.installedApps.first?.id

@@ -383,9 +383,10 @@ public final class TranslationService: @unchecked Sendable {
             req.setValue("application/x-www-form-urlencoded; charset=UTF-8", forHTTPHeaderField: "Content-Type")
             req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36", forHTTPHeaderField: "User-Agent")
 
-            var bodyComp = URLComponents()
-            bodyComp.queryItems = [URLQueryItem(name: "q", value: text)]
-            req.httpBody = bodyComp.percentEncodedQuery?.data(using: .utf8)
+            var allowed = CharacterSet.urlQueryAllowed
+            allowed.remove(charactersIn: "+&=")
+            let encodedQ = text.addingPercentEncoding(withAllowedCharacters: allowed) ?? text
+            req.httpBody = "q=\(encodedQ)".data(using: .utf8)
 
             let (data, response) = try await session.data(for: req)
             let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000.0

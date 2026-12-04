@@ -257,6 +257,11 @@ public final class RecorderViewModel: ObservableObject {
     public func playTrimmedPreview() {
         guard let player = player else { return }
         let startTime = CMTime(seconds: trimStart, preferredTimescale: 600)
+        if trimEnd > trimStart {
+            player.currentItem?.forwardPlaybackEndTime = CMTime(seconds: trimEnd, preferredTimescale: 600)
+        } else {
+            player.currentItem?.forwardPlaybackEndTime = .invalid
+        }
         player.seek(to: startTime, toleranceBefore: .zero, toleranceAfter: .zero) { _ in
             player.play()
         }
@@ -269,7 +274,12 @@ public final class RecorderViewModel: ObservableObject {
         let dir = settings.ensureCaptureSaveDirectoryExists()
         let baseName = src.deletingPathExtension().lastPathComponent
         let tag = exportPreset == .original ? (isTrimmed ? "trimmed" : "copy") : exportPreset.rawValue
-        let dest = dir.appendingPathComponent("\(baseName)_\(tag).mp4")
+        var dest = dir.appendingPathComponent("\(baseName)_\(tag).mp4")
+        var suffix = 1
+        while FileManager.default.fileExists(atPath: dest.path) {
+            dest = dir.appendingPathComponent("\(baseName)_\(tag)_\(suffix).mp4")
+            suffix += 1
+        }
         runExport(sourceURL: src, destinationURL: dest)
     }
 

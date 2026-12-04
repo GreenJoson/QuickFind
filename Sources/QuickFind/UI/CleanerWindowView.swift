@@ -6,6 +6,7 @@ struct CleanerWindowView: View {
     @State private var confirmCleanJunk = false
     @State private var confirmResetApp = false
     @State private var confirmUninstallApp = false
+    @State private var confirmCleanOrphans = false
     @State private var confirmCleanLarge = false
 
     var body: some View {
@@ -689,10 +690,19 @@ struct CleanerWindowView: View {
             case .appUninstaller:
                 if viewModel.uninstallerSubmode == .orphanResiduals {
                     Button("清理勾选的孤儿残留 (\(CleanerByteFormatter.string(viewModel.selectedOrphanBytes)))") {
-                        viewModel.cleanSelectedOrphans()
+                        confirmCleanOrphans = true
                     }
                     .buttonStyle(.borderedProminent)
+                    .tint(.red)
                     .disabled(viewModel.selectedOrphanBytes == 0 || viewModel.isCleaning)
+                    .alert("确认清理勾选的未匹配残留目录？", isPresented: $confirmCleanOrphans) {
+                        Button("取消", role: .cancel) {}
+                        Button(viewModel.permanentDelete ? "确认永久删除" : "确认移入废纸篓", role: .destructive) {
+                            viewModel.cleanSelectedOrphans()
+                        }
+                    } message: {
+                        Text("预计清理 \(CleanerByteFormatter.string(viewModel.selectedOrphanBytes))。若对应应用安装在外接盘或下载目录，请先取消勾选。")
+                    }
                 }
 
             case .largeFiles:

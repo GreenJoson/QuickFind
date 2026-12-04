@@ -601,10 +601,17 @@ public final class DiskCleanerEngine: @unchecked Sendable {
         return items
     }
 
-    /// Finds leftover Containers / Caches / Saved States belonging to apps that were ALREADY deleted from /Applications!
+    /// Finds leftover Containers / Caches / Saved States belonging to apps not found in /Applications or running processes.
     public func scanOrphanResiduals(installedBundleIds: Set<String>) -> [OrphanResidualGroup] {
         let hasFDA = Self.hasFullDiskAccess()
-        let lowerInstalled = Set(installedBundleIds.map { $0.lowercased() })
+        var knownIds = Set(installedBundleIds.map { $0.lowercased() })
+        // Exclude any currently running application (e.g. launched from ~/Downloads or an external drive)
+        for running in NSWorkspace.shared.runningApplications {
+            if let bid = running.bundleIdentifier?.lowercased() {
+                knownIds.insert(bid)
+            }
+        }
+        let lowerInstalled = knownIds
         let lib = home + "/Library"
         var scanDirs: [(String, String, String)] = [
             ("\(lib)/Saved Application State", "孤儿窗口状态", ".savedState"),
@@ -735,14 +742,27 @@ public final class DiskCleanerEngine: @unchecked Sendable {
             }
             guard FileManager.default.fileExists(atPath: std) else { continue }
 
-            // Special handling for ~/.Trash: remove contents inside ~/.Trash, not the ~/.Trash folder itself
+            // Special handling for ~/.Trash: only permanently empty when permanent == true
             if std == home + "/.Trash" {
+                guard permanent else {
+                    errors.append("系统废纸篓仅在「直接永久删除」模式下执行清空")
+                    continue
+                }
                 if let items = try? FileManager.default.contentsOfDirectory(atPath: std) {
+                    var failedCount = 0
                     for sub in items {
-                        try? FileManager.default.removeItem(atPath: std + "/" + sub)
+                        do {
+                            try FileManager.default.removeItem(atPath: std + "/" + sub)
+                        } catch {
+                            failedCount += 1
+                        }
                     }
-                    removed.append(std)
-                    freed += target.estimatedBytes
+                    if failedCount == 0 {
+                        removed.append(std)
+                        freed += target.estimatedBytes
+                    } else {
+                        errors.append("系统废纸篓有 \(failedCount) 项因权限或占用未能清空")
+                    }
                 }
                 continue
             }
@@ -753,10 +773,23 @@ public final class DiskCleanerEngine: @unchecked Sendable {
                         try FileManager.default.removeItem(atPath: std)
                     } catch {
                         // If a live process recreated a file inside a cache directory during deletion,
-                        // remove all removable children individually so 99.9% of space is still freed!
-                        if let children = try? FileManager.default.contentsOfDirectory(atPath: std) {
+                        // remove removable children individually and report any remaining failures accurately.
+                        if let children = try? FileManager.default.contentsOfDirectory(atPath: std), !children.isEmpty {
+                            var childFailures = 0
+                            var childRemoved = 0
                             for child in children {
-                                try? FileManager.default.removeItem(atPath: std + "/" + child)
+                                do {
+                                    try FileManager.default.removeItem(atPath: std + "/" + child)
+                                    childRemoved += 1
+                                } catch {
+                                    childFailures += 1
+                                }
+                            }
+                            if childRemoved == 0 {
+                                throw error
+                            }
+                            if childFailures > 0 {
+                                errors.append("\((std as NSString).lastPathComponent)：部分项被占用跳过（\(childFailures) 项）")
                             }
                         } else {
                             throw error
@@ -768,8 +801,10 @@ public final class DiskCleanerEngine: @unchecked Sendable {
                 if target.recreateEmptyDir {
                     try? FileManager.default.createDirectory(atPath: std, withIntermediateDirectories: true)
                 }
-                removed.append(std)
-                freed += target.estimatedBytes
+                if !FileManager.default.fileExists(atPath: std) || target.recreateEmptyDir {
+                    removed.append(std)
+                    freed += target.estimatedBytes
+                }
             } catch {
                 errors.append("\((std as NSString).lastPathComponent)：\(error.localizedDescription)")
             }
@@ -802,7 +837,34 @@ public final class DiskCleanerEngine: @unchecked Sendable {
         if path.hasPrefix("/System/") || path.hasPrefix(home + "/Library/Keychains/") || path.hasPrefix(home + "/.ssh/") {
             return false
         }
-        return path.hasPrefix(home + "/") || path.hasPrefix("/Applications/")
+        guard path.hasPrefix(home + "/") || path.hasPrefix("/Applications/") else {
+            return false
+        }
+
+        // Walk every ancestor component with lstat() to prevent escaping via parent symlinks!
+        let components = (path as NSString).pathComponents
+        var prefix = ""
+        for comp in components {
+            if comp == "/" {
+                prefix = "/"
+                continue
+            }
+            prefix = prefix == "/" ? "/\(comp)" : "\(prefix)/\(comp)"
+            var st = stat()
+            if lstat(prefix, &st) == 0 {
+                if (st.st_mode & S_IFMT) == S_IFLNK {
+                    return false
+                }
+            }
+        }
+
+        // Also verify resolved real path remains strictly inside allowed boundary
+        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
+        if forbiddenExact.contains(resolved) { return false }
+        if resolved.hasPrefix("/System/") || resolved.hasPrefix(home + "/Library/Keychains/") || resolved.hasPrefix(home + "/.ssh/") {
+            return false
+        }
+        return resolved.hasPrefix(home + "/") || resolved.hasPrefix("/Applications/")
     }
 
     // MARK: - Fast Allocated Size via POSIX fts_open
