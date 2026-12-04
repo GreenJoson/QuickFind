@@ -61,6 +61,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    func applicationWillTerminate(_ notification: Notification) {
+        fileIndex?.flushCacheSynchronously()
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         presentTab(workspaceState.activeTab)
         return true
@@ -130,6 +134,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         imageViewerViewModel.onStartRegionCapture = { [weak self] in
             self?.captureViewModel.startRegionCapture()
+        }
+        imageViewerViewModel.onDeletedFilePath = { [weak self] deletedPath in
+            self?.fileIndex.removePathsImmediately([deletedPath])
         }
 
         captureViewModel.onHideMainWindowForCapture = { [weak self] in

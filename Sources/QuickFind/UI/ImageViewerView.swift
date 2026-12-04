@@ -9,6 +9,14 @@ struct ImageViewerView: View {
     @State private var showExportPanel: Bool = false
     @State private var showBackgroundPopover: Bool = false
     @State private var showAssociationSheet: Bool = false
+    @State private var showRenameSheet: Bool = false
+    @State private var renameDraftText: String = ""
+    @State private var showBatchSheet: Bool = false
+    @State private var batchInitialTab: BatchToolboxTab = .rename
+    @State private var singleCustomPercentText: String = "50"
+    @State private var singleCustomWidthText: String = ""
+    @State private var singleCustomHeightText: String = ""
+    @State private var isSyncingSingleDims: Bool = false
     @State private var showFilmstrip: Bool = true
     @State private var customBgColor: Color = .black
     @State private var isDropTargeted: Bool = false
@@ -25,6 +33,11 @@ struct ImageViewerView: View {
         VStack(spacing: 0) {
             topToolbar
             Divider().opacity(0.6)
+
+            if viewModel.isCropMode {
+                cropActionBar
+                Divider().opacity(0.5)
+            }
 
             if let err = viewModel.errorMessage {
                 HStack(spacing: 8) {
@@ -77,6 +90,24 @@ struct ImageViewerView: View {
         }
         .sheet(isPresented: $showAssociationSheet) {
             formatAssociationSheet
+        }
+        .sheet(isPresented: $showRenameSheet) {
+            renameImageSheet
+        }
+        .sheet(isPresented: $showBatchSheet) {
+            BatchImageSheetView(
+                initialURLs: viewModel.imageURLs,
+                initialTab: batchInitialTab,
+                onRenameCompleted: { pairs in
+                    viewModel.applyBatchRenameResults(pairs)
+                },
+                onBatchOverwriteCompleted: {
+                    viewModel.reloadCurrentFolderAfterBatchOverwrite()
+                },
+                onDismiss: {
+                    showBatchSheet = false
+                }
+            )
         }
         .onAppear {
             customBgColor = Color(nsColor: viewModel.backgroundNSColor)
@@ -202,9 +233,21 @@ struct ImageViewerView: View {
             .disabled(viewModel.rawImage == nil)
 
             Button {
+                viewModel.toggleCropMode()
+            } label: {
+                Label("裁剪", systemImage: "crop.rotate")
+                    .font(.system(size: 11.5, weight: .medium))
+            }
+            .buttonStyle(.bordered)
+            .tint(viewModel.isCropMode ? .yellow : nil)
+            .controlSize(.small)
+            .disabled(viewModel.rawImage == nil)
+            .help("在当前图片上直接框选裁剪")
+
+            Button {
                 viewModel.sendCurrentToAnnotationStudio()
             } label: {
-                Label("标注/马赛克", systemImage: "pencil.tip.crop.circle")
+                Label("标注", systemImage: "pencil.tip.crop.circle")
                     .font(.system(size: 11.5, weight: .medium))
             }
             .buttonStyle(.bordered)
@@ -213,13 +256,35 @@ struct ImageViewerView: View {
             .help("带当前调色送入标注工作室进行画笔、画圈、打标题、马赛克与水印")
 
             Button {
-                viewModel.onStartRegionCapture?()
+                viewModel.deleteCurrentImageToTrash()
             } label: {
-                Image(systemName: "crop")
+                Image(systemName: "trash")
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .help("局部区域截图")
+            .disabled(viewModel.rawImage == nil)
+            .help("将当前图片移到废纸篓 (Delete)")
+
+            Menu {
+                Button("批量重命名（变量模板）…") {
+                    batchInitialTab = .rename
+                    showBatchSheet = true
+                }
+                Button("批量改尺寸 / 智能最优算法压缩…") {
+                    batchInitialTab = .resizeCompress
+                    showBatchSheet = true
+                }
+            } label: {
+                Label("批量处理", systemImage: "square.stack.3d.up")
+                    .font(.system(size: 11.5, weight: .medium))
+            } primaryAction: {
+                batchInitialTab = .resizeCompress
+                showBatchSheet = true
+            }
+            .menuStyle(.borderedButton)
+            .controlSize(.small)
+            .fixedSize()
+            .help("批量重命名、批量百分比/等比改尺寸、开源多算法智能压缩")
 
             Spacer(minLength: 4)
 
@@ -258,6 +323,70 @@ struct ImageViewerView: View {
         .padding(.vertical, 8)
     }
 
+    // MARK: - Crop Action Bar & Rename Sheet
+
+    private var cropActionBar: some View {
+        HStack(spacing: 10) {
+            Image(systemName: "crop.rotate")
+                .foregroundStyle(.yellow)
+            Text("裁剪模式：在图片上拖拽框选要保留的区域，按 ↵ 确认裁剪或 Esc 取消")
+                .font(.system(size: 12, weight: .medium))
+            Spacer()
+            Button("取消 (Esc)") {
+                viewModel.cancelCrop()
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
+            Button("确认裁剪 (↵)") {
+                viewModel.commitCrop()
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .disabled(viewModel.cropSelectionNormalized == nil || (viewModel.cropSelectionNormalized?.width ?? 0) < 0.01)
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 7)
+        .background(Color.yellow.opacity(0.14))
+    }
+
+    private var renameImageSheet: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("重命名图片")
+                .font(.system(size: 15, weight: .semibold))
+            TextField("输入新文件名", text: $renameDraftText)
+                .textFieldStyle(.roundedBorder)
+                .onSubmit {
+                    viewModel.renameCurrentImage(to: renameDraftText)
+                    showRenameSheet = false
+                }
+            Text("留空后缀将自动保留原文件扩展名。")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            HStack {
+                Spacer()
+                Button("取消") { showRenameSheet = false }
+                Button("确认重命名") {
+                    viewModel.renameCurrentImage(to: renameDraftText)
+                    showRenameSheet = false
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(renameDraftText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(18)
+        .frame(width: 380)
+    }
+
+    private func openRenameDialog() {
+        guard let url = viewModel.currentURL else {
+            viewModel.showStatus("剪贴板图片请使用「另存为」保存并命名")
+            return
+        }
+        renameDraftText = url.lastPathComponent
+        showRenameSheet = true
+    }
+
     // MARK: - Main Black/Custom Canvas Area
 
     private var viewerCanvasArea: some View {
@@ -267,14 +396,61 @@ struct ImageViewerView: View {
                     image: img,
                     backgroundColor: viewModel.backgroundNSColor,
                     useCheckerboard: viewModel.useCheckerboard,
+                    isCropMode: viewModel.isCropMode,
                     zoomScale: $viewModel.zoomScale,
-                    onPrevious: { viewModel.showPrevious() },
-                    onNext: { viewModel.showNext() },
-                    onToggleSlideshow: { viewModel.toggleSlideshow() }
+                    cropSelectionNormalized: $viewModel.cropSelectionNormalized,
+                    actions: ImageViewerContextActions(
+                        hasFileOnDisk: viewModel.currentURL != nil,
+                        isSlideshowPlaying: viewModel.isSlideshowPlaying,
+                        canNavigate: viewModel.imageURLs.count > 1,
+                        isZoomed: viewModel.zoomScale > 0.001,
+                        onCopyImage: { viewModel.copyCurrentToClipboard() },
+                        onPasteImage: { viewModel.pasteFromClipboard() },
+                        onCopyPath: { viewModel.copyCurrentFilePath() },
+                        onRename: { openRenameDialog() },
+                        onToggleCrop: { viewModel.toggleCropMode() },
+                        onOpenResizeCompress: {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                showExportPanel = true
+                                showColorPanel = false
+                            }
+                        },
+                        onQuickConvert: { fmt in viewModel.quickConvertAndExport(to: fmt) },
+                        onOpenColorGrading: {
+                            withAnimation(.easeInOut(duration: 0.15)) {
+                                showColorPanel = true
+                                showExportPanel = false
+                            }
+                        },
+                        onSendToAnnotation: { viewModel.sendCurrentToAnnotationStudio() },
+                        onStartRegionCapture: { viewModel.onStartRegionCapture?() },
+                        onPrevious: { viewModel.showPrevious() },
+                        onNext: { viewModel.showNext() },
+                        onToggleSlideshow: { viewModel.toggleSlideshow() },
+                        onRotateLeft: { viewModel.rotateLeft() },
+                        onRotateRight: { viewModel.rotateRight() },
+                        onFlipHorizontal: { viewModel.toggleFlipHorizontal() },
+                        onToggleZoomFit: {
+                            viewModel.zoomScale = (viewModel.zoomScale <= 0.001) ? 1.0 : 0
+                        },
+                        onSaveAs: { viewModel.exportSaveAs() },
+                        onRevealInFinder: { viewModel.revealCurrentInFinder() },
+                        onDeleteToTrash: { viewModel.deleteCurrentImageToTrash() },
+                        onOpenBatchRename: {
+                            batchInitialTab = .rename
+                            showBatchSheet = true
+                        },
+                        onOpenBatchResizeCompress: {
+                            batchInitialTab = .resizeCompress
+                            showBatchSheet = true
+                        }
+                    ),
+                    onCommitCrop: { viewModel.commitCrop() },
+                    onCancelCrop: { viewModel.cancelCrop() }
                 )
 
                 // Subtle floating left/right arrows for effortless mouse navigation
-                if viewModel.imageURLs.count > 1 {
+                if viewModel.imageURLs.count > 1 && !viewModel.isCropMode {
                     HStack {
                         Button {
                             viewModel.showPrevious()
@@ -358,10 +534,34 @@ struct ImageViewerView: View {
                     .buttonStyle(.borderedProminent)
 
                     Button {
+                        viewModel.pasteFromClipboard()
+                    } label: {
+                        Label("粘贴剪贴板图片 (⌘V)", systemImage: "doc.on.clipboard")
+                            .font(.system(size: 12.5))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.white)
+                    .keyboardShortcut("v", modifiers: .command)
+
+                    Button {
+                        batchInitialTab = .resizeCompress
+                        showBatchSheet = true
+                    } label: {
+                        Label("批量处理工具箱", systemImage: "square.stack.3d.up")
+                            .font(.system(size: 12.5))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 4)
+                    }
+                    .buttonStyle(.bordered)
+                    .tint(.white)
+
+                    Button {
                         viewModel.refreshAssociations()
                         showAssociationSheet = true
                     } label: {
-                        Label("关联系统图片格式（设为默认看图）", systemImage: "link.badge.plus")
+                        Label("关联系统图片格式", systemImage: "link.badge.plus")
                             .font(.system(size: 12.5))
                             .padding(.horizontal, 6)
                             .padding(.vertical, 4)
@@ -541,20 +741,132 @@ struct ImageViewerView: View {
                     }
                 }
 
-                VStack(alignment: .leading, spacing: 6) {
-                    Text("缩小尺寸").font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary)
-                    Picker("", selection: $viewModel.exportScale) {
-                        Text("100%").tag(1.0)
-                        Text("75%").tag(0.75)
-                        Text("50%").tag(0.50)
-                        Text("25%").tag(0.25)
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack {
+                        Text("改变尺寸").font(.system(size: 11.5, weight: .medium)).foregroundStyle(.secondary)
+                        Spacer()
+                        if let dims = viewModel.effectiveExportTargetSize {
+                            Text("\(dims.width)×\(dims.height)")
+                                .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(Color.accentColor)
+                        }
+                    }
+
+                    Picker("", selection: $viewModel.exportResizeConfig.mode) {
+                        Text("原尺寸").tag(BatchResizeModeKind.keepOriginal)
+                        Text("百分比").tag(BatchResizeModeKind.percentage)
+                        Text("自定义").tag(BatchResizeModeKind.customPixels)
                     }
                     .labelsHidden()
                     .pickerStyle(.segmented)
+                    .onChange(of: viewModel.exportResizeConfig.mode) { _, newMode in
+                        if newMode == .customPixels, let img = viewModel.displayedImage ?? viewModel.rawImage {
+                            isSyncingSingleDims = true
+                            singleCustomWidthText = "\(img.width)"
+                            singleCustomHeightText = "\(img.height)"
+                            viewModel.exportResizeConfig.customWidth = img.width
+                            viewModel.exportResizeConfig.customHeight = img.height
+                            isSyncingSingleDims = false
+                        }
+                    }
 
-                    TextField("或指定最大宽度 px（如 1280）", text: $viewModel.exportCustomMaxWidthText)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 12))
+                    if viewModel.exportResizeConfig.mode == .percentage {
+                        LazyVGrid(columns: [GridItem(.flexible()), GridItem(.flexible()), GridItem(.flexible())], spacing: 5) {
+                            ForEach(BatchResizeConfig.percentagePresets, id: \.self) { pct in
+                                let isSel = abs(viewModel.exportResizeConfig.percentage - pct) < 0.01
+                                Button {
+                                    viewModel.exportResizeConfig.percentage = pct
+                                    singleCustomPercentText = "\(Int(pct))"
+                                } label: {
+                                    Text("\(Int(pct))%")
+                                        .font(.system(size: 11, weight: isSel ? .bold : .medium, design: .monospaced))
+                                        .frame(maxWidth: .infinity)
+                                        .padding(.vertical, 4)
+                                        .background(isSel ? Color.accentColor : Color.primary.opacity(0.07))
+                                        .foregroundStyle(isSel ? .white : .primary)
+                                        .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                        HStack(spacing: 6) {
+                            Text("自定义比例").font(.system(size: 11)).foregroundStyle(.secondary)
+                            TextField("50", text: $singleCustomPercentText)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .frame(width: 56)
+                                .onChange(of: singleCustomPercentText) { _, val in
+                                    if let p = Double(val.trimmingCharacters(in: .whitespaces)), p >= 1, p <= 200 {
+                                        viewModel.exportResizeConfig.percentage = p
+                                    }
+                                }
+                            Text("%").font(.system(size: 11)).foregroundStyle(.secondary)
+                        }
+                    } else if viewModel.exportResizeConfig.mode == .customPixels {
+                        HStack(spacing: 6) {
+                            Text("宽").font(.system(size: 11)).foregroundStyle(.secondary)
+                            TextField("宽", text: $singleCustomWidthText)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .onChange(of: singleCustomWidthText) { _, val in
+                                    guard !isSyncingSingleDims else { return }
+                                    viewModel.exportResizeConfig.anchorAxis = .width
+                                    guard let w = Int(val.trimmingCharacters(in: .whitespaces)), w >= 1 else {
+                                        viewModel.exportResizeConfig.customWidth = nil
+                                        return
+                                    }
+                                    viewModel.exportResizeConfig.customWidth = w
+                                    if viewModel.exportResizeConfig.lockAspectRatio, let img = viewModel.displayedImage ?? viewModel.rawImage, img.width > 0 {
+                                        let h = max(1, Int(round(Double(w) * Double(img.height) / Double(img.width))))
+                                        isSyncingSingleDims = true
+                                        singleCustomHeightText = "\(h)"
+                                        viewModel.exportResizeConfig.customHeight = h
+                                        isSyncingSingleDims = false
+                                    }
+                                }
+
+                            Text("高").font(.system(size: 11)).foregroundStyle(.secondary)
+                            TextField("高", text: $singleCustomHeightText)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.system(size: 11.5, design: .monospaced))
+                                .onChange(of: singleCustomHeightText) { _, val in
+                                    guard !isSyncingSingleDims else { return }
+                                    viewModel.exportResizeConfig.anchorAxis = .height
+                                    guard let h = Int(val.trimmingCharacters(in: .whitespaces)), h >= 1 else {
+                                        viewModel.exportResizeConfig.customHeight = nil
+                                        return
+                                    }
+                                    viewModel.exportResizeConfig.customHeight = h
+                                    if viewModel.exportResizeConfig.lockAspectRatio, let img = viewModel.displayedImage ?? viewModel.rawImage, img.height > 0 {
+                                        let w = max(1, Int(round(Double(h) * Double(img.width) / Double(img.height))))
+                                        isSyncingSingleDims = true
+                                        singleCustomWidthText = "\(w)"
+                                        viewModel.exportResizeConfig.customWidth = w
+                                        isSyncingSingleDims = false
+                                    }
+                                }
+                        }
+
+                        Toggle("锁定等宽高比", isOn: $viewModel.exportResizeConfig.lockAspectRatio)
+                            .toggleStyle(.checkbox)
+                            .font(.system(size: 11.5))
+                            .onChange(of: viewModel.exportResizeConfig.lockAspectRatio) { _, locked in
+                                guard locked, let img = viewModel.displayedImage ?? viewModel.rawImage, img.width > 0, img.height > 0 else { return }
+                                if viewModel.exportResizeConfig.anchorAxis == .width, let w = viewModel.exportResizeConfig.customWidth {
+                                    let h = max(1, Int(round(Double(w) * Double(img.height) / Double(img.width))))
+                                    isSyncingSingleDims = true
+                                    singleCustomHeightText = "\(h)"
+                                    viewModel.exportResizeConfig.customHeight = h
+                                    isSyncingSingleDims = false
+                                } else if let h = viewModel.exportResizeConfig.customHeight {
+                                    let w = max(1, Int(round(Double(h) * Double(img.width) / Double(img.height))))
+                                    isSyncingSingleDims = true
+                                    singleCustomWidthText = "\(w)"
+                                    viewModel.exportResizeConfig.customWidth = w
+                                    isSyncingSingleDims = false
+                                }
+                            }
+                    }
                 }
 
                 // Live Size Comparison Card
@@ -800,7 +1112,7 @@ struct ImageViewerView: View {
                 .buttonStyle(.link)
                 .font(.system(size: 11))
             } else {
-                Text("滚轮切换上一张/下一张 · ⌘+滚轮缩放 · 双击切换 100%")
+                Text("滚轮切图 · ⌘C 复制 · ⌘V 粘贴 · Delete 删除 · 右键更多功能")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }

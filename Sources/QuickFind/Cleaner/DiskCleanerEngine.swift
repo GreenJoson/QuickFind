@@ -728,11 +728,13 @@ public final class DiskCleanerEngine: @unchecked Sendable {
 
     public func executeClean(
         targets: [(path: String, estimatedBytes: Int64, recreateEmptyDir: Bool)],
-        permanent: Bool
+        permanent: Bool,
+        allowAdminPrivilegeFallback: Bool = true
     ) -> CleanExecutionSummary {
         var removed: [String] = []
         var freed: Int64 = 0
         var errors: [String] = []
+        var privilegedCandidates: [(stdPath: String, estimatedBytes: Int64, recreateEmptyDir: Bool, originalError: String)] = []
 
         for target in targets {
             let std = (target.path as NSString).standardizingPath
@@ -740,7 +742,7 @@ public final class DiskCleanerEngine: @unchecked Sendable {
                 errors.append("已拦截高危路径：\(std)")
                 continue
             }
-            guard FileManager.default.fileExists(atPath: std) else { continue }
+            guard FileManager.default.fileExists(atPath: std) || isSymlinkAtPath(std) else { continue }
 
             // Special handling for ~/.Trash: only permanently empty when permanent == true
             if std == home + "/.Trash" {
@@ -772,6 +774,11 @@ public final class DiskCleanerEngine: @unchecked Sendable {
                     do {
                         try FileManager.default.removeItem(atPath: std)
                     } catch {
+                        // Root-owned .app bundles in /Applications (e.g. .pkg / App Store installs) fail with EACCES/permission error.
+                        // Do not partially strip an .app bundle without privileges; escalate cleanly as a single batch!
+                        if std.hasPrefix("/Applications/") || isPermissionError(error) {
+                            throw error
+                        }
                         // If a live process recreated a file inside a cache directory during deletion,
                         // remove removable children individually and report any remaining failures accurately.
                         if let children = try? FileManager.default.contentsOfDirectory(atPath: std), !children.isEmpty {
@@ -806,11 +813,124 @@ public final class DiskCleanerEngine: @unchecked Sendable {
                     freed += target.estimatedBytes
                 }
             } catch {
-                errors.append("\((std as NSString).lastPathComponent)：\(error.localizedDescription)")
+                if allowAdminPrivilegeFallback && (isPermissionError(error) || std.hasPrefix("/Applications/")) {
+                    privilegedCandidates.append((std, target.estimatedBytes, target.recreateEmptyDir, error.localizedDescription))
+                } else {
+                    errors.append("\((std as NSString).lastPathComponent)：\(error.localizedDescription)")
+                }
+            }
+        }
+
+        // Batch-escalate permission-blocked targets (such as root:wheel owned /Applications/*.app bundles)
+        // via macOS native Touch ID / Administrator password authorization dialog.
+        if !privilegedCandidates.isEmpty {
+            let paths = privilegedCandidates.map(\.stdPath)
+            let privError = executePrivilegedRemoval(paths: paths, permanent: permanent)
+            for item in privilegedCandidates {
+                if item.recreateEmptyDir {
+                    try? FileManager.default.createDirectory(atPath: item.stdPath, withIntermediateDirectories: true)
+                }
+                let stillExists = FileManager.default.fileExists(atPath: item.stdPath) || isSymlinkAtPath(item.stdPath)
+                if !stillExists || item.recreateEmptyDir {
+                    removed.append(item.stdPath)
+                    freed += item.estimatedBytes
+                } else {
+                    let reason = privError ?? item.originalError
+                    errors.append("\((item.stdPath as NSString).lastPathComponent)：\(reason)")
+                }
             }
         }
 
         return CleanExecutionSummary(removedPaths: removed, freedBytes: freed, errors: errors)
+    }
+
+    private func isSymlinkAtPath(_ path: String) -> Bool {
+        var st = stat()
+        return lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK
+    }
+
+    private func isPermissionError(_ error: Error) -> Bool {
+        let nsErr = error as NSError
+        if nsErr.domain == NSCocoaErrorDomain {
+            if nsErr.code == NSFileWriteNoPermissionError || nsErr.code == NSFileReadNoPermissionError {
+                return true
+            }
+        }
+        if nsErr.domain == NSPOSIXErrorDomain {
+            if nsErr.code == Int(EACCES) || nsErr.code == Int(EPERM) {
+                return true
+            }
+        }
+        if let underlying = nsErr.userInfo[NSUnderlyingErrorKey] as? Error {
+            return isPermissionError(underlying)
+        }
+        return false
+    }
+
+    /// Prompts macOS native Touch ID / Administrator dialog to remove validated root-owned targets (e.g. .pkg / App Store .app bundles).
+    private func executePrivilegedRemoval(paths: [String], permanent: Bool) -> String? {
+        let safePaths = paths.filter { isSafeToRemove($0) }
+        guard !safePaths.isEmpty else { return "路径未通过安全校验" }
+
+        let shellCmd: String
+        if permanent {
+            let quoted = safePaths.map(Self.shellSingleQuote).joined(separator: " ")
+            shellCmd = "/bin/rm -rf -- \(quoted)"
+        } else {
+            let trashQuoted = Self.shellSingleQuote(home + "/.Trash")
+            let moveSteps = safePaths.map { path -> String in
+                let src = Self.shellSingleQuote(path)
+                let baseName = (path as NSString).lastPathComponent
+                let dstBase = Self.shellSingleQuote(home + "/.Trash/" + baseName)
+                let stamp = Int(Date().timeIntervalSince1970)
+                let dstAlt = Self.shellSingleQuote(home + "/.Trash/\(baseName)_\(stamp)")
+                return "if [ -e \(dstBase) ]; then /bin/mv -f -- \(src) \(dstAlt); else /bin/mv -f -- \(src) \(dstBase); fi"
+            }
+            shellCmd = "/bin/mkdir -p \(trashQuoted) && " + moveSteps.joined(separator: " && ")
+        }
+
+        // Escape for AppleScript string literal
+        let escapedForAS = shellCmd
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+        let scriptSource = "do shell script \"\(escapedForAS)\" with administrator privileges"
+
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+        process.arguments = ["-e", scriptSource]
+        let stderrPipe = Pipe()
+        process.standardError = stderrPipe
+        process.standardOutput = FileHandle.nullDevice
+
+        final class Box: @unchecked Sendable { var data = Data() }
+        let errBox = Box()
+        let group = DispatchGroup()
+        group.enter()
+        do {
+            try process.run()
+        } catch {
+            group.leave()
+            return "无法拉起管理员授权：\(error.localizedDescription)"
+        }
+        DispatchQueue.global(qos: .utility).async {
+            errBox.data = stderrPipe.fileHandleForReading.readDataToEndOfFile()
+            group.leave()
+        }
+        process.waitUntilExit()
+        group.wait()
+
+        if process.terminationStatus == 0 {
+            return nil
+        }
+        let msg = String(data: errBox.data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if msg.contains("-128") || msg.localizedCaseInsensitiveContains("cancel") {
+            return "已取消管理员密码授权（该应用属系统/root 权限安装，需授权后才能卸载）"
+        }
+        return msg.isEmpty ? "管理员权限删除失败" : msg
+    }
+
+    private static func shellSingleQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
     }
 
     private func isSafeToRemove(_ path: String) -> Bool {
@@ -841,10 +961,11 @@ public final class DiskCleanerEngine: @unchecked Sendable {
             return false
         }
 
-        // Walk every ancestor component with lstat() to prevent escaping via parent symlinks!
+        // Walk every ANCESTOR component with lstat() to prevent escaping via parent symlinks
+        // (while still allowing unlinking a leaf symlink inside /Applications or ~ safely).
         let components = (path as NSString).pathComponents
         var prefix = ""
-        for comp in components {
+        for comp in components.dropLast() {
             if comp == "/" {
                 prefix = "/"
                 continue
@@ -858,13 +979,21 @@ public final class DiskCleanerEngine: @unchecked Sendable {
             }
         }
 
-        // Also verify resolved real path remains strictly inside allowed boundary
-        let resolved = URL(fileURLWithPath: path).resolvingSymlinksInPath().path
-        if forbiddenExact.contains(resolved) { return false }
-        if resolved.hasPrefix("/System/") || resolved.hasPrefix(home + "/Library/Keychains/") || resolved.hasPrefix(home + "/.ssh/") {
-            return false
+        // Also verify resolved parent directory remains strictly inside allowed boundary
+        let parentPath = (path as NSString).deletingLastPathComponent
+        let resolvedParent = URL(fileURLWithPath: parentPath).resolvingSymlinksInPath().path
+        if resolvedParent == "/Applications" || resolvedParent.hasPrefix("/Applications/") {
+            return true
         }
-        return resolved.hasPrefix(home + "/") || resolved.hasPrefix("/Applications/")
+        if resolvedParent == home || resolvedParent.hasPrefix(home + "/") {
+            let resolvedLeaf = resolvedParent + "/" + (path as NSString).lastPathComponent
+            if forbiddenExact.contains(resolvedLeaf) { return false }
+            if resolvedLeaf.hasPrefix(home + "/Library/Keychains/") || resolvedLeaf.hasPrefix(home + "/.ssh/") {
+                return false
+            }
+            return true
+        }
+        return false
     }
 
     // MARK: - Fast Allocated Size via POSIX fts_open

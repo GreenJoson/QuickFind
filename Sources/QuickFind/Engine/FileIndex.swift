@@ -59,6 +59,23 @@ public final class FileIndex: @unchecked Sendable {
     private var isIndexing = false
     private var lastIndexedAt: Date?
     private var lastDurationSeconds: Double = 0
+    private var lastEventId: UInt64 = 0
+
+    private struct IndexCheckpointMeta: Codable {
+        let lastEventId: UInt64
+        let roots: [String]
+        let excludedNames: [String]
+        let excludedSubpaths: [String]
+        let includeHiddenFiles: Bool
+        let savedAt: Date
+
+        func matches(_ config: IndexConfig) -> Bool {
+            roots == config.roots
+                && Set(excludedNames) == config.excludedNames
+                && excludedSubpaths == config.excludedSubpaths
+                && includeHiddenFiles == config.includeHiddenFiles
+        }
+    }
 
     /// Folders that macOS TCC may pause `opendir()` on while waiting for user approval.
     /// Each scans on its own isolated thread so a TCC prompt NEVER blocks `Projects` or other folders.
@@ -90,12 +107,50 @@ public final class FileIndex: @unchecked Sendable {
 
     public func start(autoReindexMinutes: Int = 30) {
         let loaded = loadCacheFromDisk()
-        if loaded {
-            notifyStats()
+        let savedMeta = loadCheckpointMetaFromDisk()
+
+        let canResumeIncrementally: Bool
+        if loaded,
+           let meta = savedMeta,
+           meta.matches(currentConfig),
+           meta.lastEventId > 0,
+           meta.lastEventId != UInt64(kFSEventStreamEventIdSinceNow) {
+            let ageDays = Date().timeIntervalSince(meta.savedAt) / 86_400.0
+            canResumeIncrementally = ageDays >= 0 && ageDays < 14.0
+        } else {
+            canResumeIncrementally = false
         }
-        watcher?.start(paths: currentConfig.roots)
+
         configureAutoReindex(minutes: autoReindexMinutes)
-        rebuildIndex(config: currentConfig)
+
+        if canResumeIncrementally, let meta = savedMeta {
+            lock.lock()
+            lastEventId = meta.lastEventId
+            lastIndexedAt = meta.savedAt
+            lock.unlock()
+            notifyStats()
+            // Resume kernel FSEvents from exact saved event ID — replays ONLY changes made while app was quit!
+            watcher?.start(paths: currentConfig.roots, sinceWhen: FSEventStreamEventId(meta.lastEventId))
+        } else {
+            if loaded {
+                notifyStats()
+            }
+            let baselineId = FSEventsWatcher.currentKernelEventId()
+            lock.lock()
+            lastEventId = baselineId
+            lock.unlock()
+            watcher?.start(paths: currentConfig.roots)
+            rebuildIndex(config: currentConfig)
+        }
+    }
+
+    /// Flushes the binary index and latest FSEvents checkpoint to disk synchronously (e.g. before app termination).
+    public func flushCacheSynchronously() {
+        persistenceQueue.sync {
+            pendingPersistWorkItem?.cancel()
+            pendingPersistWorkItem = nil
+            saveCacheToDisk()
+        }
     }
 
     public func configureAutoReindex(minutes: Int) {
@@ -127,6 +182,7 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     public func rebuildIndex(config: IndexConfig? = nil) {
+        let preScanEventId = FSEventsWatcher.currentKernelEventId()
         lock.lock()
         if let config = config {
             currentConfig = config
@@ -134,6 +190,7 @@ public final class FileIndex: @unchecked Sendable {
         let activeConfig = currentConfig
         scanGeneration &+= 1
         let gen = scanGeneration
+        lastEventId = max(lastEventId, preScanEventId)
         deletedTombstones.removeAll()
         liveAdditionsDuringScan.removeAll()
         isIndexing = true
@@ -531,17 +588,50 @@ public final class FileIndex: @unchecked Sendable {
     // MARK: - Incremental FSEvents Updates (O(1) per file, zero redundant tree re-scans!)
 
     private func handleFSEvents(_ records: [FSEventRecord]) {
+        let historyDoneFlag = UInt32(kFSEventStreamEventFlagHistoryDone)
+        let droppedFlags = UInt32(
+            kFSEventStreamEventFlagKernelDropped
+            | kFSEventStreamEventFlagUserDropped
+            | kFSEventStreamEventFlagEventIdsWrapped
+            | kFSEventStreamEventFlagRootChanged
+        )
+
+        var maxSeenId: UInt64 = 0
+        var needsFullRescan = false
+        var sawHistoryDone = false
+
+        for rec in records {
+            if rec.eventId > maxSeenId && rec.eventId != UInt64(kFSEventStreamEventIdSinceNow) {
+                maxSeenId = rec.eventId
+            }
+            if (rec.flags & historyDoneFlag) != 0 {
+                sawHistoryDone = true
+            }
+            if (rec.flags & droppedFlags) != 0 {
+                needsFullRescan = true
+            }
+        }
+
         lock.lock()
+        if maxSeenId > lastEventId {
+            lastEventId = maxSeenId
+        }
         let config = currentConfig
         let knownPathsSnapshot = pathToIndex
         lock.unlock()
 
+        if needsFullRescan {
+            rebuildIndex(config: config)
+            return
+        }
+
         let rootsSet = Set(config.roots.map { ($0 as NSString).standardizingPath })
 
-        // Deduplicate by standardized path, OR-ing event flags
+        // Deduplicate by standardized path, OR-ing event flags (skipping HistoryDone sentinel)
         var mergedFlagsByPath: [String: UInt32] = [:]
         mergedFlagsByPath.reserveCapacity(records.count)
         for rec in records {
+            if (rec.flags & historyDoneFlag) != 0 { continue }
             let std = (rec.path as NSString).standardizingPath
             mergedFlagsByPath[std] = (mergedFlagsByPath[std] ?? 0) | rec.flags
         }
@@ -599,7 +689,12 @@ public final class FileIndex: @unchecked Sendable {
             }
         }
 
-        guard !additionsOrUpdates.isEmpty || !removals.isEmpty else { return }
+        guard !additionsOrUpdates.isEmpty || !removals.isEmpty else {
+            if sawHistoryDone || maxSeenId > 0 {
+                scheduleSaveCacheToDisk()
+            }
+            return
+        }
 
         lock.lock()
         let removalSet = Set(removals)
@@ -866,6 +961,18 @@ public final class FileIndex: @unchecked Sendable {
         return dir.appendingPathComponent("index_v1.bin")
     }
 
+    private static var checkpointMetaURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first!
+        let dir = appSupport.appendingPathComponent("QuickFind", isDirectory: true)
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("index_meta.json")
+    }
+
+    private func loadCheckpointMetaFromDisk() -> IndexCheckpointMeta? {
+        guard let data = try? Data(contentsOf: Self.checkpointMetaURL) else { return nil }
+        return try? JSONDecoder().decode(IndexCheckpointMeta.self, from: data)
+    }
+
     private func scheduleSaveCacheToDisk() {
         persistenceQueue.async { [weak self] in
             guard let self = self else { return }
@@ -881,6 +988,9 @@ public final class FileIndex: @unchecked Sendable {
     private func saveCacheToDisk() {
         lock.lock()
         let snapshot = entries
+        let cfg = currentConfig
+        let evId = max(lastEventId, FSEventsWatcher.currentKernelEventId())
+        lastEventId = evId
         lock.unlock()
 
         var data = Data()
@@ -906,6 +1016,18 @@ public final class FileIndex: @unchecked Sendable {
         }
 
         try? data.write(to: Self.cacheFileURL, options: .atomic)
+
+        let meta = IndexCheckpointMeta(
+            lastEventId: evId,
+            roots: cfg.roots,
+            excludedNames: Array(cfg.excludedNames).sorted(),
+            excludedSubpaths: cfg.excludedSubpaths,
+            includeHiddenFiles: cfg.includeHiddenFiles,
+            savedAt: Date()
+        )
+        if let metaData = try? JSONEncoder().encode(meta) {
+            try? metaData.write(to: Self.checkpointMetaURL, options: .atomic)
+        }
     }
 
     @discardableResult

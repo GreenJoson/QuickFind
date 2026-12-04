@@ -140,6 +140,11 @@ struct SettingsView: View {
                         viewModel.rebuildIndex()
                     }
 
+                Toggle("截图时自动隐藏 QuickFind 窗口", isOn: $settings.captureHideMainWindow)
+                Text("关闭后（默认）按 ⌥A / ⌥⇧A 截图不会退到后台，可直接截取 QuickFind 自身界面及任意其他软件。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
                 Picker("定时全量校验索引", selection: $settings.autoReindexMinutes) {
                     Text("每 15 分钟").tag(15)
                     Text("每 30 分钟（推荐）").tag(30)

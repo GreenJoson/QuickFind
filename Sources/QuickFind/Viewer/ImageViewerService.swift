@@ -275,6 +275,16 @@ public enum ImageViewerService {
 
         let outW = max(1, Int(round(origW * targetScale)))
         let outH = max(1, Int(round(origH * targetScale)))
+        return resizeImageExact(image, targetWidth: outW, targetHeight: outH)
+    }
+
+    /// Resizes a CGImage to exact pixel dimensions (supports both aspect-locked and non-proportional custom dimensions).
+    public static func resizeImageExact(_ image: CGImage, targetWidth: Int, targetHeight: Int) -> CGImage? {
+        let outW = max(1, targetWidth)
+        let outH = max(1, targetHeight)
+        if outW == image.width && outH == image.height {
+            return image
+        }
         let cs = CGColorSpace(name: CGColorSpace.sRGB) ?? CGColorSpaceCreateDeviceRGB()
         guard let ctx = CGContext(
             data: nil,
@@ -290,6 +300,23 @@ public enum ImageViewerService {
         ctx.interpolationQuality = .high
         ctx.draw(image, in: CGRect(x: 0, y: 0, width: outW, height: outH))
         return ctx.makeImage()
+    }
+
+    /// Reads image pixel dimensions cheaply via ImageIO header metadata without full pixel decoding.
+    public static func fastReadImageDimensions(url: URL) -> (width: Int, height: Int)? {
+        guard let src = CGImageSourceCreateWithURL(url as CFURL, nil),
+              let props = CGImageSourceCopyPropertiesAtIndex(src, 0, nil) as? [CFString: Any],
+              let w = (props[kCGImagePropertyPixelWidth] as? NSNumber)?.intValue,
+              let h = (props[kCGImagePropertyPixelHeight] as? NSNumber)?.intValue,
+              w > 0, h > 0 else {
+            return nil
+        }
+        let orientation = (props[kCGImagePropertyOrientation] as? NSNumber)?.intValue ?? 1
+        // Orientations 5, 6, 7, 8 swap width and height
+        if orientation >= 5 && orientation <= 8 {
+            return (h, w)
+        }
+        return (w, h)
     }
 
     public static func readMetadata(url: URL, cgImage: CGImage) -> ViewedImageMetadata {

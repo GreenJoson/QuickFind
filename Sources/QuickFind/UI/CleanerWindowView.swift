@@ -15,6 +15,26 @@ struct CleanerWindowView: View {
             if !viewModel.hasFullDiskAccess {
                 fullDiskAccessBanner
             }
+            if let err = viewModel.errorMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.red)
+                    Text(err)
+                        .font(.system(size: 12))
+                        .lineLimit(2)
+                    Spacer()
+                    Button {
+                        viewModel.errorMessage = nil
+                    } label: {
+                        Image(systemName: "xmark")
+                            .font(.system(size: 10))
+                    }
+                    .buttonStyle(.plain)
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 7)
+                .background(Color.red.opacity(0.12))
+            }
             Divider()
             tabSelectorBar
             Divider()

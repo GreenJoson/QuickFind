@@ -34,6 +34,10 @@ public final class ImageViewerViewModel: ObservableObject {
         didSet { applyAdjustmentsDebounced() }
     }
 
+    // Interactive Crop State
+    @Published public var isCropMode: Bool = false
+    @Published public var cropSelectionNormalized: CGRect?
+
     // Export / Resize / Compress / Format Convert State
     @Published public var exportFormat: ImageExportFormat = .webp {
         didSet { scheduleExportEstimate() }
@@ -48,6 +52,9 @@ public final class ImageViewerViewModel: ObservableObject {
         didSet { scheduleExportEstimate() }
     }
     @Published public var exportCustomMaxWidthText: String = "" {
+        didSet { scheduleExportEstimate() }
+    }
+    @Published public var exportResizeConfig: BatchResizeConfig = BatchResizeConfig() {
         didSet { scheduleExportEstimate() }
     }
     @Published public private(set) var estimatedExportBytes: Int?
@@ -66,6 +73,7 @@ public final class ImageViewerViewModel: ObservableObject {
     public let settings: AppSettings
     public var onSendToAnnotationStudio: ((CGImage, String) -> Void)?
     public var onStartRegionCapture: (() -> Void)?
+    public var onDeletedFilePath: ((String) -> Void)?
 
     private var loadGeneration: UInt64 = 0
     private var adjustTask: Task<Void, Never>?
@@ -169,6 +177,8 @@ public final class ImageViewerViewModel: ObservableObject {
         let gen = loadGeneration
         isLoading = true
         zoomScale = 0
+        isCropMode = false
+        cropSelectionNormalized = nil
         adjustment = ImageColorAdjustment()
         errorMessage = nil
 
@@ -187,6 +197,10 @@ public final class ImageViewerViewModel: ObservableObject {
                 self.rawImage = cg
                 self.displayedImage = cg
                 self.metadata = ImageViewerService.readMetadata(url: url, cgImage: cg)
+                if self.exportResizeConfig.mode == .customPixels {
+                    self.exportResizeConfig.customWidth = cg.width
+                    self.exportResizeConfig.customHeight = cg.height
+                }
                 self.scheduleExportEstimate()
             }
         }
@@ -313,6 +327,219 @@ public final class ImageViewerViewModel: ObservableObject {
         showStatus("已复制图片到剪贴板 (\(img.width)×\(img.height))")
     }
 
+    // MARK: - Paste / Rename / Crop / Delete-to-Trash / Quick Convert
+
+    public func pasteFromClipboard() {
+        stopSlideshow()
+        errorMessage = nil
+        let pb = NSPasteboard.general
+
+        // 1. If an image file URL was copied in Finder, open it so sibling folder indexing works too!
+        if let urls = pb.readObjects(forClasses: [NSURL.self], options: [.urlReadingFileURLsOnly: true]) as? [URL],
+           let imgURL = urls.first(where: { ImageViewerService.isSupportedImageURL($0) }) {
+            openURL(imgURL)
+            showStatus("已粘贴打开 \(imgURL.lastPathComponent)")
+            return
+        }
+
+        // 2. Otherwise read raw image pixels from clipboard
+        guard let cg = ImageExportService.readImageFromClipboard() else {
+            showStatus("剪贴板中当前没有图片")
+            return
+        }
+
+        loadGeneration &+= 1
+        imageURLs = []
+        currentIndex = 0
+        rawImage = cg
+        displayedImage = cg
+        zoomScale = 0
+        isCropMode = false
+        cropSelectionNormalized = nil
+        adjustment = ImageColorAdjustment()
+        metadata = ViewedImageMetadata(
+            url: URL(fileURLWithPath: "/Clipboard/剪贴板图片.png"),
+            width: cg.width,
+            height: cg.height,
+            fileSizeBytes: 0,
+            formatLabel: "CLIPBOARD"
+        )
+        scheduleExportEstimate()
+        showStatus("已粘贴剪贴板图片 (\(cg.width)×\(cg.height))")
+    }
+
+    public func deleteCurrentImageToTrash() {
+        guard let url = currentURL else {
+            if rawImage != nil {
+                rawImage = nil
+                displayedImage = nil
+                metadata = nil
+                showStatus("已关闭当前剪贴板图片")
+            }
+            return
+        }
+        stopSlideshow()
+        errorMessage = nil
+
+        do {
+            try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+        } catch {
+            if FileManager.default.fileExists(atPath: url.path) {
+                errorMessage = "移入废纸篓失败：\(error.localizedDescription)"
+                return
+            }
+        }
+
+        let deletedName = url.lastPathComponent
+        onDeletedFilePath?(url.path)
+        thumbnails.removeValue(forKey: url)
+
+        let oldIdx = currentIndex
+        imageURLs.remove(at: oldIdx)
+
+        if imageURLs.isEmpty {
+            currentIndex = 0
+            rawImage = nil
+            displayedImage = nil
+            metadata = nil
+            isCropMode = false
+            cropSelectionNormalized = nil
+            showStatus("已移到废纸篓：\(deletedName)（目录已空）")
+        } else {
+            currentIndex = min(oldIdx, imageURLs.count - 1)
+            loadCurrentImage()
+            preloadNearbyThumbnails()
+            showStatus("已移到废纸篓：\(deletedName)")
+        }
+    }
+
+    public func renameCurrentImage(to rawNewName: String) {
+        guard let oldURL = currentURL else {
+            showStatus("剪贴板图片请使用「另存为」保存并命名")
+            return
+        }
+        var trimmed = rawNewName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, !trimmed.contains("/"), !trimmed.contains(":") else {
+            errorMessage = "文件名无效（不能为空或包含 /、:）"
+            return
+        }
+
+        // Preserve original extension if user omitted it
+        let oldExt = oldURL.pathExtension
+        if (trimmed as NSString).pathExtension.isEmpty && !oldExt.isEmpty {
+            trimmed += "." + oldExt
+        }
+
+        let newURL = oldURL.deletingLastPathComponent().appendingPathComponent(trimmed).standardizedFileURL
+        guard newURL != oldURL.standardizedFileURL else { return }
+        guard !FileManager.default.fileExists(atPath: newURL.path) else {
+            errorMessage = "同目录下已存在同名文件：\(trimmed)"
+            return
+        }
+
+        do {
+            try FileManager.default.moveItem(at: oldURL, to: newURL)
+            if let oldThumb = thumbnails.removeValue(forKey: oldURL) {
+                thumbnails[newURL] = oldThumb
+            }
+            imageURLs[currentIndex] = newURL
+            if let img = displayedImage ?? rawImage {
+                metadata = ImageViewerService.readMetadata(url: newURL, cgImage: img)
+            }
+            errorMessage = nil
+            showStatus("已重命名为 \(trimmed)")
+        } catch {
+            errorMessage = "重命名失败：\(error.localizedDescription)"
+        }
+    }
+
+    public func toggleCropMode() {
+        guard rawImage != nil else { return }
+        isCropMode.toggle()
+        if !isCropMode {
+            cropSelectionNormalized = nil
+        } else {
+            zoomScale = 0 // Auto-fit so user can frame the entire image cleanly
+            showStatus("裁剪模式：在图片上拖拽框选要保留的区域，按 ↵ 确认或 Esc 取消")
+        }
+    }
+
+    public func commitCrop() {
+        guard isCropMode,
+              let normRect = cropSelectionNormalized,
+              let currentImg = displayedImage ?? rawImage else {
+            isCropMode = false
+            cropSelectionNormalized = nil
+            return
+        }
+
+        let w = CGFloat(currentImg.width)
+        let h = CGFloat(currentImg.height)
+        // Normalized rect uses top-left origin (0...1), matching CGImage.cropping(to:)
+        let pxRect = CGRect(
+            x: max(0, floor(normRect.minX * w)),
+            y: max(0, floor(normRect.minY * h)),
+            width: max(2, ceil(normRect.width * w)),
+            height: max(2, ceil(normRect.height * h))
+        ).intersection(CGRect(x: 0, y: 0, width: w, height: h))
+
+        guard !pxRect.isNull, pxRect.width >= 4, pxRect.height >= 4,
+              let cropped = currentImg.cropping(to: pxRect) else {
+            showStatus("裁剪区域过小，请重新框选")
+            return
+        }
+
+        rawImage = cropped
+        displayedImage = cropped
+        adjustment = ImageColorAdjustment()
+        isCropMode = false
+        cropSelectionNormalized = nil
+        zoomScale = 0
+        if let url = currentURL {
+            metadata = ViewedImageMetadata(
+                url: url,
+                width: cropped.width,
+                height: cropped.height,
+                fileSizeBytes: metadata?.fileSizeBytes ?? 0,
+                formatLabel: metadata?.formatLabel ?? url.pathExtension.uppercased()
+            )
+        } else {
+            metadata = ViewedImageMetadata(
+                url: URL(fileURLWithPath: "/Clipboard/裁剪图片.png"),
+                width: cropped.width,
+                height: cropped.height,
+                fileSizeBytes: 0,
+                formatLabel: "CROPPED"
+            )
+        }
+        scheduleExportEstimate()
+        showStatus("已裁剪为 \(cropped.width)×\(cropped.height)（按 ⌘C 复制或导出保存）")
+    }
+
+    public func cancelCrop() {
+        isCropMode = false
+        cropSelectionNormalized = nil
+    }
+
+    public func copyCurrentFilePath() {
+        guard let url = currentURL else {
+            showStatus("当前为剪贴板图片，暂无磁盘路径")
+            return
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(url.path, forType: .string)
+        showStatus("已复制文件路径")
+    }
+
+    public func quickConvertAndExport(to format: ImageExportFormat) {
+        exportFormat = format
+        if currentURL != nil {
+            exportToSameDirectory()
+        } else {
+            exportSaveAs()
+        }
+    }
+
     public func exportToSameDirectory() {
         guard let img = preparedOutputImage(), let srcURL = currentURL else { return }
         let dir = srcURL.deletingLastPathComponent()
@@ -382,8 +609,53 @@ public final class ImageViewerViewModel: ObservableObject {
         )
     }
 
+    public func applyBatchRenameResults(_ pairs: [(oldURL: URL, newURL: URL)]) {
+        guard !pairs.isEmpty else { return }
+        let map = Dictionary(uniqueKeysWithValues: pairs.map { ($0.oldURL.standardizedFileURL, $0.newURL.standardizedFileURL) })
+        imageURLs = imageURLs.map { map[$0.standardizedFileURL] ?? $0 }
+        for (oldURL, newURL) in pairs {
+            if let thumb = thumbnails.removeValue(forKey: oldURL.standardizedFileURL) {
+                thumbnails[newURL.standardizedFileURL] = thumb
+            }
+        }
+        if let cur = currentURL, let img = displayedImage ?? rawImage {
+            metadata = ImageViewerService.readMetadata(url: cur, cgImage: img)
+        }
+        showStatus("批量重命名完成：已更新 \(pairs.count) 张图片")
+    }
+
+    public func reloadCurrentFolderAfterBatchOverwrite() {
+        if let cur = currentURL {
+            if FileManager.default.fileExists(atPath: cur.path) {
+                openURL(cur)
+            } else {
+                openURL(cur.deletingLastPathComponent())
+            }
+        }
+    }
+
+    public var effectiveExportTargetSize: (width: Int, height: Int)? {
+        guard let img = displayedImage ?? rawImage else { return nil }
+        if exportResizeConfig.mode != .keepOriginal {
+            return BatchImageEngine.computeTargetSize(originalWidth: img.width, originalHeight: img.height, config: exportResizeConfig)
+        }
+        if let maxW = parsedCustomMaxWidth, img.width > maxW {
+            let ratio = Double(maxW) / Double(img.width)
+            return (maxW, max(1, Int(round(Double(img.height) * ratio))))
+        }
+        let s = max(0.05, min(2.0, exportScale))
+        if abs(s - 1.0) > 0.001 {
+            return (max(1, Int(round(Double(img.width) * s))), max(1, Int(round(Double(img.height) * s))))
+        }
+        return (img.width, img.height)
+    }
+
     private func preparedOutputImage() -> CGImage? {
         guard let img = displayedImage ?? rawImage else { return nil }
+        if exportResizeConfig.mode != .keepOriginal {
+            let dims = BatchImageEngine.computeTargetSize(originalWidth: img.width, originalHeight: img.height, config: exportResizeConfig)
+            return ImageViewerService.resizeImageExact(img, targetWidth: dims.width, targetHeight: dims.height) ?? img
+        }
         return ImageViewerService.resizeImage(img, maxWidth: parsedCustomMaxWidth, scale: exportScale) ?? img
     }
 

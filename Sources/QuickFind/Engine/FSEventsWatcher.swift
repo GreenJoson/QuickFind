@@ -4,6 +4,13 @@ import Foundation
 public struct FSEventRecord: Sendable {
     public let path: String
     public let flags: UInt32
+    public let eventId: UInt64
+
+    public init(path: String, flags: UInt32, eventId: UInt64 = 0) {
+        self.path = path
+        self.flags = flags
+        self.eventId = eventId
+    }
 }
 
 public final class FSEventsWatcher: @unchecked Sendable {
@@ -19,7 +26,14 @@ public final class FSEventsWatcher: @unchecked Sendable {
         stop()
     }
 
-    public func start(paths: [String]) {
+    public static func currentKernelEventId() -> UInt64 {
+        UInt64(FSEventsGetCurrentEventId())
+    }
+
+    public func start(
+        paths: [String],
+        sinceWhen: FSEventStreamEventId = FSEventStreamEventId(kFSEventStreamEventIdSinceNow)
+    ) {
         stop()
         let existingPaths = paths.filter { FileManager.default.fileExists(atPath: $0) }
         guard !existingPaths.isEmpty else { return }
@@ -32,7 +46,7 @@ public final class FSEventsWatcher: @unchecked Sendable {
             copyDescription: nil
         )
 
-        let callback: FSEventStreamCallback = { _, clientCallBackInfo, numEvents, eventPaths, eventFlags, _ in
+        let callback: FSEventStreamCallback = { _, clientCallBackInfo, numEvents, eventPaths, eventFlags, eventIds in
             guard let info = clientCallBackInfo else { return }
             let watcher = Unmanaged<FSEventsWatcher>.fromOpaque(info).takeUnretainedValue()
             guard let cfArray = unsafeBitCast(eventPaths, to: NSArray.self) as? [String] else { return }
@@ -43,7 +57,11 @@ public final class FSEventsWatcher: @unchecked Sendable {
             var records: [FSEventRecord] = []
             records.reserveCapacity(count)
             for i in 0..<count {
-                records.append(FSEventRecord(path: cfArray[i], flags: eventFlags[i]))
+                records.append(FSEventRecord(
+                    path: cfArray[i],
+                    flags: eventFlags[i],
+                    eventId: UInt64(eventIds[i])
+                ))
             }
             watcher.onEvents(records)
         }
@@ -52,6 +70,7 @@ public final class FSEventsWatcher: @unchecked Sendable {
             kFSEventStreamCreateFlagUseCFTypes
             | kFSEventStreamCreateFlagFileEvents
             | kFSEventStreamCreateFlagNoDefer
+            | kFSEventStreamCreateFlagWatchRoot
         )
 
         guard let streamRef = FSEventStreamCreate(
@@ -59,7 +78,7 @@ public final class FSEventsWatcher: @unchecked Sendable {
             callback,
             &context,
             existingPaths as CFArray,
-            FSEventStreamEventId(kFSEventStreamEventIdSinceNow),
+            sinceWhen,
             0.20,
             flags
         ) else {

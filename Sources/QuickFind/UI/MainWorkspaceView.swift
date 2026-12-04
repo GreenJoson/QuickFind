@@ -264,6 +264,18 @@ struct MainWorkspaceView: View {
                     ) {
                         recorderViewModel.toggleRecording()
                     }
+
+                    Toggle(isOn: $settings.captureHideMainWindow) {
+                        Text("截图时隐藏自身")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .toggleStyle(.checkbox)
+                    .controlSize(.small)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 6)
+                    .padding(.top, 2)
+                    .help("关闭时（默认）可直接截取 QuickFind 自身窗口；开启时截图前会自动退到后台")
                 }
                 .padding(.horizontal, 10)
             }

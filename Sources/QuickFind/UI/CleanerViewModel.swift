@@ -30,6 +30,7 @@ public final class CleanerViewModel: ObservableObject {
     @Published public var diskSpace: DiskSpaceInfo = .current()
     @Published public var permanentDelete: Bool = true
     @Published public var statusMessage: String?
+    @Published public var errorMessage: String?
     @Published public private(set) var hasFullDiskAccess: Bool = DiskCleanerEngine.hasFullDiskAccess()
 
     // Tab 1: Junk Scan
@@ -282,14 +283,18 @@ public final class CleanerViewModel: ObservableObject {
                     if let idx = self.installedApps.firstIndex(where: { $0.id == appId }) {
                         self.installedApps[idx].residuals = refreshedResiduals
                     }
+                    self.errorMessage = summary.errors.first
                     let errSuffix = summary.errors.isEmpty ? "" : "（部分跳过：\(summary.errors.first ?? "")）"
                     self.statusMessage = "已重置 \(app.name) 的缓存与数据（释放 \(CleanerByteFormatter.string(summary.freedBytes))）\(errSuffix)"
                 } else if appBundleStillExists {
                     if let idx = self.installedApps.firstIndex(where: { $0.id == appId }) {
                         self.installedApps[idx].residuals = refreshedResiduals
                     }
-                    self.statusMessage = "卸载 \(app.name) 未完全成功：应用本体未能删除（\(summary.errors.first ?? "权限不足")）"
+                    let msg = "卸载 \(app.name) 未完全成功：应用本体未能删除（\(summary.errors.first ?? "权限不足")）"
+                    self.errorMessage = msg
+                    self.statusMessage = msg
                 } else {
+                    self.errorMessage = nil
                     self.installedApps.removeAll { $0.id == appId }
                     self.selectedAppId = self.installedApps.first?.id
                     self.statusMessage = "已连根卸载 \(app.name)，共清理 \(summary.removedPaths.count) 处文件（\(CleanerByteFormatter.string(summary.freedBytes))）"
