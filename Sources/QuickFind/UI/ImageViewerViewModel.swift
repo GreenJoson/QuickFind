@@ -12,6 +12,36 @@ public final class ImageViewerViewModel: ObservableObject {
     @Published public private(set) var metadata: ViewedImageMetadata?
     @Published public private(set) var isLoading: Bool = false
     @Published public private(set) var thumbnails: [URL: CGImage] = [:]
+    @Published public private(set) var galleryMetadataByURL: [URL: ImageGalleryListMetadata] = [:]
+
+    // Expandable Thumbnail Gallery & Detailed List State
+    @Published public var isThumbnailGalleryExpanded: Bool = false {
+        didSet {
+            if isThumbnailGalleryExpanded {
+                stopSlideshow()
+                if thumbnailDisplayMode == .list || gallerySortField != .name {
+                    preloadAllGalleryMetadataIfNeeded()
+                }
+            }
+        }
+    }
+    @Published public var thumbnailDisplayMode: ImageThumbnailDisplayMode {
+        didSet {
+            settings.viewerThumbnailDisplayMode = thumbnailDisplayMode.rawValue
+            if thumbnailDisplayMode == .list {
+                preloadAllGalleryMetadataIfNeeded()
+            }
+        }
+    }
+    @Published public var gallerySortField: ImageGallerySortField = .name {
+        didSet {
+            if gallerySortField != .name {
+                preloadAllGalleryMetadataIfNeeded()
+            }
+        }
+    }
+    @Published public var gallerySortAscending: Bool = true
+    @Published public var galleryFilterText: String = ""
 
     // View & Slideshow State
     @Published public var zoomScale: CGFloat = 0 // 0 = auto-fit
@@ -82,6 +112,15 @@ public final class ImageViewerViewModel: ObservableObject {
     private var slideshowTimer: Timer?
     private var toastTask: Task<Void, Never>?
     private var thumbTask: Task<Void, Never>?
+    private var metadataBatchTask: Task<Void, Never>?
+    private var thumbnailAccessOrder: [URL] = []
+    private var thumbnailPixelResolutions: [URL: Int] = [:]
+    private var inFlightThumbnailKeys: Set<String> = []
+    private var activeThumbnailLoads: Int = 0
+    private var pendingThumbnailQueue: [(url: URL, pixelSize: Int)] = []
+    private let maxThumbnailCacheCount: Int = 360
+    private let maxConcurrentThumbnailLoads: Int = 4
+    private var folderGeneration: UInt64 = 0
 
     public init(settings: AppSettings? = nil) {
         let s = settings ?? AppSettings.shared
@@ -89,6 +128,7 @@ public final class ImageViewerViewModel: ObservableObject {
         self.backgroundHex = s.viewerBackgroundHex
         self.useCheckerboard = s.viewerUseCheckerboard
         self.slideshowIntervalSeconds = s.viewerSlideshowSeconds
+        self.thumbnailDisplayMode = ImageThumbnailDisplayMode(rawValue: s.viewerThumbnailDisplayMode) ?? .medium
         refreshAssociations()
     }
 
@@ -149,8 +189,21 @@ public final class ImageViewerViewModel: ObservableObject {
             currentIndex = indexed.currentIndex
         }
 
+        folderGeneration &+= 1
+        metadataBatchTask?.cancel()
+        galleryMetadataByURL.removeAll(keepingCapacity: true)
+        pendingThumbnailQueue.removeAll(keepingCapacity: true)
+        inFlightThumbnailKeys.removeAll(keepingCapacity: true)
+        galleryFilterText = ""
+        if imageURLs.count <= 1 {
+            isThumbnailGalleryExpanded = false
+        }
+
         loadCurrentImage()
         preloadNearbyThumbnails()
+        if isThumbnailGalleryExpanded && (thumbnailDisplayMode == .list || gallerySortField != .name) {
+            preloadAllGalleryMetadataIfNeeded()
+        }
     }
 
     public func selectIndex(_ index: Int) {
@@ -217,25 +270,228 @@ public final class ImageViewerViewModel: ObservableObject {
         let start = max(0, center - 12)
         let end = min(urls.count - 1, center + 16)
         let slice = Array(urls[start...end])
+        let targetPx = isThumbnailGalleryExpanded ? thumbnailDisplayMode.thumbnailDecodeMaxPx : 180
 
-        thumbTask = Task { [weak self] in
-            for url in slice {
-                guard !Task.isCancelled else { return }
-                let alreadyCached = await MainActor.run { self?.thumbnails[url] != nil }
-                if alreadyCached { continue }
-                if let thumb = await ImageViewerService.loadCGImage(from: url, maxPixelSize: 160) {
-                    guard !Task.isCancelled else { return }
+        for url in slice {
+            requestThumbnailIfNeeded(for: url, targetPixelSize: targetPx)
+        }
+    }
+
+    /// Lazy LRU thumbnail loader safe for folders with hundreds/thousands of images.
+    /// Automatically upgrades resolution when switching from Small -> Medium -> Large!
+    public func requestThumbnailIfNeeded(for url: URL, targetPixelSize: Int) {
+        let clampedPx = max(96, min(512, targetPixelSize))
+        if thumbnails[url] != nil, (thumbnailPixelResolutions[url] ?? 0) >= clampedPx {
+            touchThumbnailLRU(url)
+            return
+        }
+        let reqKey = "\(url.path)#\(clampedPx)"
+        guard !inFlightThumbnailKeys.contains(reqKey) else { return }
+        inFlightThumbnailKeys.insert(reqKey)
+        pendingThumbnailQueue.append((url, clampedPx))
+        drainThumbnailQueue()
+    }
+
+    private func drainThumbnailQueue() {
+        while activeThumbnailLoads < maxConcurrentThumbnailLoads, !pendingThumbnailQueue.isEmpty {
+            let next = pendingThumbnailQueue.removeFirst()
+            let gen = folderGeneration
+            activeThumbnailLoads += 1
+            let reqKey = "\(next.url.path)#\(next.pixelSize)"
+
+            Task { [weak self] in
+                let thumb = await ImageViewerService.loadCGImage(from: next.url, maxPixelSize: next.pixelSize)
+                await MainActor.run { [weak self] in
+                    guard let self = self else { return }
+                    self.activeThumbnailLoads = max(0, self.activeThumbnailLoads - 1)
+                    self.inFlightThumbnailKeys.remove(reqKey)
+                    if self.folderGeneration == gen, let thumb {
+                        let existingRes = self.thumbnailPixelResolutions[next.url] ?? 0
+                        if self.thumbnails[next.url] == nil || next.pixelSize >= existingRes {
+                            self.thumbnails[next.url] = thumb
+                            self.thumbnailPixelResolutions[next.url] = next.pixelSize
+                            self.touchThumbnailLRU(next.url)
+                            self.evictThumbnailsIfNeeded()
+                        }
+                    }
+                    self.drainThumbnailQueue()
+                }
+            }
+        }
+    }
+
+    private func touchThumbnailLRU(_ url: URL) {
+        if let existing = thumbnailAccessOrder.firstIndex(of: url) {
+            thumbnailAccessOrder.remove(at: existing)
+        }
+        thumbnailAccessOrder.append(url)
+    }
+
+    private func evictThumbnailsIfNeeded() {
+        while thumbnails.count > maxThumbnailCacheCount, !thumbnailAccessOrder.isEmpty {
+            let oldest = thumbnailAccessOrder.removeFirst()
+            thumbnails.removeValue(forKey: oldest)
+            thumbnailPixelResolutions.removeValue(forKey: oldest)
+        }
+    }
+
+    // MARK: - Expanded Gallery Metadata, Sorting, Filtering & Actions
+
+    public func toggleThumbnailGalleryExpanded() {
+        guard imageURLs.count > 1 else { return }
+        isThumbnailGalleryExpanded.toggle()
+    }
+
+    public func toggleGallerySort(by field: ImageGallerySortField) {
+        if gallerySortField == field {
+            gallerySortAscending.toggle()
+        } else {
+            gallerySortField = field
+            // Dates and file sizes naturally default to newest / largest first
+            gallerySortAscending = (field == .name || field == .format)
+        }
+    }
+
+    public func requestGalleryMetadataIfNeeded(for url: URL) {
+        guard galleryMetadataByURL[url] == nil else { return }
+        let gen = folderGeneration
+        Task.detached(priority: .utility) { [weak self] in
+            let meta = ImageViewerService.readGalleryItemMetadata(url: url, includeDimensions: true)
+            await MainActor.run { [weak self] in
+                guard let self = self, self.folderGeneration == gen else { return }
+                self.galleryMetadataByURL[url] = meta
+            }
+        }
+    }
+
+    public func preloadAllGalleryMetadataIfNeeded() {
+        let urls = imageURLs
+        guard !urls.isEmpty else { return }
+        let missing = urls.filter { galleryMetadataByURL[$0] == nil }
+        guard !missing.isEmpty else { return }
+        metadataBatchTask?.cancel()
+        let gen = folderGeneration
+
+        metadataBatchTask = Task { [weak self] in
+            var batch: [URL: ImageGalleryListMetadata] = [:]
+            batch.reserveCapacity(32)
+            for (i, url) in missing.enumerated() {
+                if Task.isCancelled { return }
+                let meta = await Task.detached(priority: .utility) {
+                    ImageViewerService.readGalleryItemMetadata(url: url, includeDimensions: true)
+                }.value
+                if Task.isCancelled { return }
+                batch[url] = meta
+                if batch.count >= 24 || i == missing.count - 1 {
+                    let flush = batch
+                    batch.removeAll(keepingCapacity: true)
                     await MainActor.run { [weak self] in
-                        guard let self = self else { return }
-                        self.thumbnails[url] = thumb
-                        if self.thumbnails.count > 64 {
-                            self.thumbnails.removeAll(keepingCapacity: true)
-                            self.thumbnails[url] = thumb
+                        guard let self = self, self.folderGeneration == gen else { return }
+                        for (k, v) in flush {
+                            self.galleryMetadataByURL[k] = v
                         }
                     }
                 }
             }
         }
+    }
+
+    public func filteredAndSortedGalleryEntries() -> [(index: Int, url: URL)] {
+        let trimmed = galleryFilterText.trimmingCharacters(in: .whitespacesAndNewlines)
+        var pairs: [(index: Int, url: URL)] = imageURLs.enumerated().compactMap { idx, url in
+            if !trimmed.isEmpty {
+                let name = url.lastPathComponent
+                let ext = url.pathExtension
+                if !name.localizedCaseInsensitiveContains(trimmed) && !ext.localizedCaseInsensitiveContains(trimmed) {
+                    return nil
+                }
+            }
+            return (idx, url)
+        }
+
+        let asc = gallerySortAscending
+        let field = gallerySortField
+        let metaMap = galleryMetadataByURL
+
+        pairs.sort { lhs, rhs in
+            let cmp: ComparisonResult
+            switch field {
+            case .name:
+                cmp = lhs.url.lastPathComponent.localizedStandardCompare(rhs.url.lastPathComponent)
+            case .format:
+                let lf = lhs.url.pathExtension.lowercased()
+                let rf = rhs.url.pathExtension.lowercased()
+                cmp = lf == rf
+                    ? lhs.url.lastPathComponent.localizedStandardCompare(rhs.url.lastPathComponent)
+                    : lf.localizedStandardCompare(rf)
+            case .fileSize:
+                let ls = metaMap[lhs.url]?.fileSizeBytes ?? -1
+                let rs = metaMap[rhs.url]?.fileSizeBytes ?? -1
+                cmp = ls == rs
+                    ? lhs.url.lastPathComponent.localizedStandardCompare(rhs.url.lastPathComponent)
+                    : (ls < rs ? .orderedAscending : .orderedDescending)
+            case .createdAt:
+                let ld = metaMap[lhs.url]?.createdAt?.timeIntervalSince1970 ?? -1
+                let rd = metaMap[rhs.url]?.createdAt?.timeIntervalSince1970 ?? -1
+                cmp = ld == rd
+                    ? lhs.url.lastPathComponent.localizedStandardCompare(rhs.url.lastPathComponent)
+                    : (ld < rd ? .orderedAscending : .orderedDescending)
+            case .modifiedAt:
+                let ld = metaMap[lhs.url]?.modifiedAt?.timeIntervalSince1970 ?? -1
+                let rd = metaMap[rhs.url]?.modifiedAt?.timeIntervalSince1970 ?? -1
+                cmp = ld == rd
+                    ? lhs.url.lastPathComponent.localizedStandardCompare(rhs.url.lastPathComponent)
+                    : (ld < rd ? .orderedAscending : .orderedDescending)
+            case .dimensions:
+                let la = metaMap[lhs.url]?.pixelArea ?? -1
+                let ra = metaMap[rhs.url]?.pixelArea ?? -1
+                cmp = la == ra
+                    ? lhs.url.lastPathComponent.localizedStandardCompare(rhs.url.lastPathComponent)
+                    : (la < ra ? .orderedAscending : .orderedDescending)
+            }
+            return asc ? (cmp == .orderedAscending) : (cmp == .orderedDescending)
+        }
+
+        return pairs
+    }
+
+    public func deleteImageToTrash(at index: Int) {
+        guard index >= 0, index < imageURLs.count else { return }
+        if index == currentIndex {
+            deleteCurrentImageToTrash()
+            return
+        }
+        let url = imageURLs[index]
+        do {
+            try FileManager.default.trashItem(at: url, resultingItemURL: nil)
+        } catch {
+            if FileManager.default.fileExists(atPath: url.path) {
+                errorMessage = "移入废纸篓失败：\(error.localizedDescription)"
+                return
+            }
+        }
+        onDeletedFilePath?(url.path)
+        thumbnails.removeValue(forKey: url)
+        thumbnailPixelResolutions.removeValue(forKey: url)
+        galleryMetadataByURL.removeValue(forKey: url)
+        imageURLs.remove(at: index)
+        if index < currentIndex {
+            currentIndex = max(0, currentIndex - 1)
+        }
+        if imageURLs.count <= 1 {
+            isThumbnailGalleryExpanded = false
+        }
+        showStatus("已移到废纸篓：\(url.lastPathComponent)")
+    }
+
+    public func revealInFinder(url: URL) {
+        NSWorkspace.shared.activateFileViewerSelecting([url])
+    }
+
+    public func copyFilePath(url: URL) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(url.path, forType: .string)
+        showStatus("已复制文件路径")
     }
 
     // MARK: - Slideshow (轮播下一张)
@@ -402,6 +658,8 @@ public final class ImageViewerViewModel: ObservableObject {
         let deletedName = url.lastPathComponent
         onDeletedFilePath?(url.path)
         thumbnails.removeValue(forKey: url)
+        thumbnailPixelResolutions.removeValue(forKey: url)
+        galleryMetadataByURL.removeValue(forKey: url)
 
         let oldIdx = currentIndex
         imageURLs.remove(at: oldIdx)
@@ -451,6 +709,10 @@ public final class ImageViewerViewModel: ObservableObject {
             if let oldThumb = thumbnails.removeValue(forKey: oldURL) {
                 thumbnails[newURL] = oldThumb
             }
+            if let oldRes = thumbnailPixelResolutions.removeValue(forKey: oldURL) {
+                thumbnailPixelResolutions[newURL] = oldRes
+            }
+            galleryMetadataByURL.removeValue(forKey: oldURL)
             imageURLs[currentIndex] = newURL
             if loadedImageURL == oldURL.standardizedFileURL {
                 loadedImageURL = newURL.standardizedFileURL
@@ -636,6 +898,10 @@ public final class ImageViewerViewModel: ObservableObject {
             if let thumb = thumbnails.removeValue(forKey: oldURL.standardizedFileURL) {
                 thumbnails[newURL.standardizedFileURL] = thumb
             }
+            if let res = thumbnailPixelResolutions.removeValue(forKey: oldURL.standardizedFileURL) {
+                thumbnailPixelResolutions[newURL.standardizedFileURL] = res
+            }
+            galleryMetadataByURL.removeValue(forKey: oldURL.standardizedFileURL)
         }
         if let loaded = loadedImageURL, let mapped = map[loaded] {
             loadedImageURL = mapped

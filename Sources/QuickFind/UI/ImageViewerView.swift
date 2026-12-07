@@ -58,13 +58,35 @@ struct ImageViewerView: View {
             }
 
             HStack(spacing: 0) {
-                VStack(spacing: 0) {
-                    viewerCanvasArea
-                    if showFilmstrip && viewModel.imageURLs.count > 1 {
-                        Divider().opacity(0.5)
-                        thumbnailFilmstrip
+                ZStack(alignment: .bottom) {
+                    VStack(spacing: 0) {
+                        viewerCanvasArea
+                        if showFilmstrip && viewModel.imageURLs.count > 1 {
+                            Divider().opacity(0.5)
+                            thumbnailFilmstrip
+                        }
+                    }
+
+                    if viewModel.isThumbnailGalleryExpanded && viewModel.imageURLs.count > 1 {
+                        ImageThumbnailGalleryView(
+                            viewModel: viewModel,
+                            onSelectAndCollapse: { idx in
+                                viewModel.selectIndex(idx)
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                    viewModel.isThumbnailGalleryExpanded = false
+                                }
+                            },
+                            onCollapse: {
+                                withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                    viewModel.isThumbnailGalleryExpanded = false
+                                }
+                            }
+                        )
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                        .zIndex(20)
                     }
                 }
+                .clipped()
 
                 if showColorPanel && viewModel.rawImage != nil {
                     Divider().opacity(0.6)
@@ -153,6 +175,19 @@ struct ImageViewerView: View {
                 .controlSize(.small)
                 .disabled(viewModel.imageURLs.count <= 1)
                 .help("下一张（→ 或鼠标下滚）")
+
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        viewModel.toggleThumbnailGalleryExpanded()
+                    }
+                } label: {
+                    Image(systemName: viewModel.isThumbnailGalleryExpanded ? "rectangle.compress.vertical" : "square.grid.2x2")
+                }
+                .buttonStyle(.bordered)
+                .tint(viewModel.isThumbnailGalleryExpanded ? .accentColor : nil)
+                .controlSize(.small)
+                .disabled(viewModel.imageURLs.count <= 1)
+                .help(viewModel.isThumbnailGalleryExpanded ? "收起缩略图区" : "展开全部缩略图（小/中/大网格与详细列表）")
 
                 Menu {
                     Button(viewModel.isSlideshowPlaying ? "暂停轮播" : "开始自动轮播") {
@@ -574,50 +609,98 @@ struct ImageViewerView: View {
         }
     }
 
-    // MARK: - Bottom Thumbnail Filmstrip
+    // MARK: - Bottom Thumbnail Filmstrip (With Pull-Up Expand Bar)
 
     private var thumbnailFilmstrip: some View {
-        ScrollViewReader { proxy in
-            ScrollView(.horizontal, showsIndicators: false) {
-                LazyHStack(spacing: 6) {
-                    ForEach(Array(viewModel.imageURLs.enumerated()), id: \.element) { idx, url in
-                        let isSelected = (idx == viewModel.currentIndex)
-                        Button {
-                            viewModel.selectIndex(idx)
-                        } label: {
-                            ZStack {
-                                if let thumb = viewModel.thumbnails[url] {
-                                    Image(decorative: thumb, scale: 1.0)
-                                        .resizable()
-                                        .aspectRatio(contentMode: .fill)
-                                } else {
-                                    Color.white.opacity(0.08)
-                                    Text(url.pathExtension.uppercased())
-                                        .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(.secondary)
-                                }
-                            }
-                            .frame(width: 62, height: 46)
-                            .clipped()
-                            .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                            .overlay(
-                                RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                    .stroke(isSelected ? Color.accentColor : Color.white.opacity(0.15), lineWidth: isSelected ? 2.2 : 0.8)
-                            )
-                        }
-                        .buttonStyle(.plain)
-                        .id(idx)
-                        .help(url.lastPathComponent)
+        VStack(spacing: 0) {
+            // Pull-up bar: click or drag upward to expand the full adaptive thumbnail grid / detailed list!
+            HStack(spacing: 8) {
+                Spacer()
+                Button {
+                    withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                        viewModel.isThumbnailGalleryExpanded = true
                     }
+                } label: {
+                    HStack(spacing: 5) {
+                        Image(systemName: "chevron.up")
+                            .font(.system(size: 10, weight: .bold))
+                            .foregroundStyle(.white.opacity(0.85))
+                        Text("展开全部缩略图")
+                            .font(.system(size: 10.5, weight: .semibold))
+                            .foregroundStyle(.white.opacity(0.85))
+                        Text("(\(viewModel.imageURLs.count) 张 · 网格/列表)")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.white.opacity(0.5))
+                    }
+                    .padding(.horizontal, 12)
+                    .padding(.vertical, 3)
+                    .background(Color.white.opacity(0.08))
+                    .clipShape(Capsule())
                 }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 6)
+                .buttonStyle(.plain)
+                .help("点击或向上拖动，展开整片区域浏览全部缩略图（支持小/中/大网格与详细列表）")
+                Spacer()
             }
-            .frame(height: 60)
-            .background(Color.black.opacity(0.82))
-            .onChange(of: viewModel.currentIndex) { _, newIdx in
-                withAnimation(.easeOut(duration: 0.15)) {
-                    proxy.scrollTo(newIdx, anchor: .center)
+            .padding(.top, 4)
+            .padding(.bottom, 2)
+            .background(Color.black.opacity(0.88))
+            .contentShape(Rectangle())
+            .gesture(
+                DragGesture(minimumDistance: 10)
+                    .onEnded { value in
+                        if value.translation.height < -24 {
+                            withAnimation(.spring(response: 0.28, dampingFraction: 0.86)) {
+                                viewModel.isThumbnailGalleryExpanded = true
+                            }
+                        }
+                    }
+            )
+
+            ScrollViewReader { proxy in
+                ScrollView(.horizontal, showsIndicators: false) {
+                    LazyHStack(spacing: 6) {
+                        ForEach(Array(viewModel.imageURLs.enumerated()), id: \.element) { idx, url in
+                            let isSelected = (idx == viewModel.currentIndex)
+                            Button {
+                                viewModel.selectIndex(idx)
+                            } label: {
+                                ZStack {
+                                    if let thumb = viewModel.thumbnails[url] {
+                                        Image(decorative: thumb, scale: 1.0)
+                                            .resizable()
+                                            .aspectRatio(contentMode: .fill)
+                                    } else {
+                                        Color.white.opacity(0.08)
+                                        Text(url.pathExtension.uppercased())
+                                            .font(.system(size: 9, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .frame(width: 62, height: 46)
+                                .clipped()
+                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                .overlay(
+                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                        .stroke(isSelected ? Color.accentColor : Color.white.opacity(0.15), lineWidth: isSelected ? 2.2 : 0.8)
+                                )
+                            }
+                            .buttonStyle(.plain)
+                            .id(idx)
+                            .help(url.lastPathComponent)
+                            .onAppear {
+                                viewModel.requestThumbnailIfNeeded(for: url, targetPixelSize: 180)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 5)
+                }
+                .frame(height: 58)
+                .background(Color.black.opacity(0.82))
+                .onChange(of: viewModel.currentIndex) { _, newIdx in
+                    withAnimation(.easeOut(duration: 0.15)) {
+                        proxy.scrollTo(newIdx, anchor: .center)
+                    }
                 }
             }
         }
