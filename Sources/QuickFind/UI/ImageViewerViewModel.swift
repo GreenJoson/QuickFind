@@ -12,6 +12,8 @@ public final class ImageViewerViewModel: ObservableObject {
     @Published public private(set) var metadata: ViewedImageMetadata?
     @Published public private(set) var isLoading: Bool = false
     @Published public private(set) var galleryMetadataByURL: [URL: ImageGalleryListMetadata] = [:]
+    public private(set) var galleryEntriesRevision: Int = 0
+    public private(set) var galleryMetadataRevision: Int = 0
 
     // Expandable Thumbnail Gallery & Detailed List State
     @Published public var isThumbnailGalleryExpanded: Bool = false {
@@ -344,6 +346,7 @@ public final class ImageViewerViewModel: ObservableObject {
 
     private func invalidateSortedGalleryCache() {
         cachedSortedEntries = nil
+        galleryEntriesRevision &+= 1
     }
 
     public func toggleThumbnailGalleryExpanded() {
@@ -372,6 +375,7 @@ public final class ImageViewerViewModel: ObservableObject {
             }
             await MainActor.run { [weak self] in
                 guard let self = self, self.folderGeneration == gen else { return }
+                self.galleryMetadataRevision &+= 1
                 self.galleryMetadataByURL[url] = meta
                 if self.gallerySortField != .name && self.gallerySortField != .format {
                     self.invalidateSortedGalleryCache()
@@ -410,6 +414,7 @@ public final class ImageViewerViewModel: ObservableObject {
 
                 await MainActor.run { [weak self] in
                     guard let self = self, self.folderGeneration == gen else { return }
+                    self.galleryMetadataRevision &+= 1
                     for (k, v) in batch {
                         self.galleryMetadataByURL[k] = v
                     }

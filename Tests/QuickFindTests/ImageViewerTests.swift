@@ -282,4 +282,47 @@ final class ImageViewerTests: XCTestCase {
         pipeline.invalidate(url: urls[0])
         XCTAssertNil(pipeline.cachedThumbnail(for: urls[0], maxPixelSize: 160))
     }
+
+    @MainActor
+    func testNativeGalleryCollectionLayout5000ItemsInstantSwitching() {
+        let layout = GalleryCollectionLayout()
+        layout.itemCount = 5000
+        layout.aspectRatioProvider = { idx in
+            switch idx % 3 {
+            case 0: return 16.0 / 9.0
+            case 1: return 1.0
+            default: return 9.0 / 16.0
+            }
+        }
+
+        let start = CFAbsoluteTimeGetCurrent()
+        let configs: [(ImageThumbnailDisplayMode, ImageGalleryLayoutStyle)] = [
+            (.small, .square),
+            (.medium, .square),
+            (.large, .square),
+            (.medium, .waterfall),
+            (.small, .waterfall),
+            (.list, .square)
+        ]
+
+        var tileWidths: [ImageThumbnailDisplayMode: CGFloat] = [:]
+        for (mode, style) in configs {
+            layout.displayMode = mode
+            layout.layoutStyle = style
+            layout.prepareFrames(forWidth: 1000)
+            if style == .square && mode.isGrid {
+                tileWidths[mode] = layout.lastTileWidth
+            }
+            // Spatial bucket lookup for a single 800pt viewport should return only a tiny visible slice
+            let visible = layout.layoutAttributesForElements(in: NSRect(x: 0, y: 2000, width: 1000, height: 800))
+            XCTAssertFalse(visible.isEmpty)
+            XCTAssertLessThan(visible.count, 260)
+        }
+        let elapsedMs = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
+
+        XCTAssertLessThan(tileWidths[.small]!, tileWidths[.medium]!)
+        XCTAssertLessThan(tileWidths[.medium]!, tileWidths[.large]!)
+        // All 6 full layout passes over 5,000 items should finish well under 250ms even in Debug builds
+        XCTAssertLessThan(elapsedMs, 250.0, "6 layout switches for 5000 items took \(elapsedMs) ms")
+    }
 }
