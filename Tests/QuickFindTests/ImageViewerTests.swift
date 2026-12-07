@@ -170,4 +170,116 @@ final class ImageViewerTests: XCTestCase {
         let byFmt = vm.filteredAndSortedGalleryEntries()
         XCTAssertEqual(byFmt.first?.url.lastPathComponent, "beta.jpg")
     }
+
+    func testSmallMediumLargeMonotonicSizingAcrossAllWidths() {
+        for width in stride(from: CGFloat(340), through: CGFloat(2200), by: 20) {
+            let colsSmall = ImageViewerService.adaptiveGridColumnCount(availableWidth: width, mode: .small)
+            let colsMedium = ImageViewerService.adaptiveGridColumnCount(availableWidth: width, mode: .medium)
+            let colsLarge = ImageViewerService.adaptiveGridColumnCount(availableWidth: width, mode: .large)
+
+            XCTAssertGreaterThan(colsSmall, colsMedium, "Width \(width): small must have more columns than medium")
+            XCTAssertGreaterThan(colsMedium, colsLarge, "Width \(width): medium must have more columns than large")
+
+            let wSmall = ImageViewerService.adaptiveTileWidth(availableWidth: width, mode: .small, columnCount: colsSmall)
+            let wMedium = ImageViewerService.adaptiveTileWidth(availableWidth: width, mode: .medium, columnCount: colsMedium)
+            let wLarge = ImageViewerService.adaptiveTileWidth(availableWidth: width, mode: .large, columnCount: colsLarge)
+
+            XCTAssertLessThan(wSmall, wMedium, "Width \(width): small tile must be strictly smaller than medium")
+            XCTAssertLessThan(wMedium, wLarge, "Width \(width): medium tile must be strictly smaller than large")
+            XCTAssertGreaterThanOrEqual(wMedium, wSmall * 1.35, "Width \(width): medium should be clearly larger than small (\(wSmall) vs \(wMedium))")
+            XCTAssertGreaterThanOrEqual(wLarge, wMedium * 1.25, "Width \(width): large should be clearly larger than medium (\(wMedium) vs \(wLarge))")
+        }
+    }
+
+    func testWaterfallColumnPackingPreservesAspectRatiosAndBalancesHeights() {
+        let uWide = URL(fileURLWithPath: "/tmp/wide.jpg")     // 16:9 landscape
+        let uSquare = URL(fileURLWithPath: "/tmp/square.jpg") // 1:1 square
+        let uTall = URL(fileURLWithPath: "/tmp/tall.jpg")     // 9:16 portrait
+        let uTall2 = URL(fileURLWithPath: "/tmp/tall2.jpg")   // 2:3 portrait
+        let uWide2 = URL(fileURLWithPath: "/tmp/wide2.jpg")   // 3:2 landscape
+
+        let ratios: [URL: CGFloat] = [
+            uWide: 16.0 / 9.0,
+            uSquare: 1.0,
+            uTall: 9.0 / 16.0,
+            uTall2: 2.0 / 3.0,
+            uWide2: 3.0 / 2.0
+        ]
+        let entries: [(index: Int, url: URL)] = [
+            (0, uWide), (1, uSquare), (2, uTall), (3, uTall2), (4, uWide2)
+        ]
+
+        let cols = ImageViewerService.buildWaterfallColumns(
+            entries: entries,
+            aspectRatioForURL: { ratios[$0] },
+            columnCount: 3,
+            innerImageWidth: 160,
+            spacing: 10,
+            footerHeight: 24
+        )
+
+        XCTAssertEqual(cols.count, 3)
+        let flat = cols.flatMap { $0 }
+        XCTAssertEqual(flat.count, 5)
+
+        let hWide = flat.first(where: { $0.url == uWide })!.imageHeight
+        let hSquare = flat.first(where: { $0.url == uSquare })!.imageHeight
+        let hTall = flat.first(where: { $0.url == uTall })!.imageHeight
+
+        XCTAssertLessThan(hWide, hSquare)
+        XCTAssertLessThan(hSquare, hTall)
+        XCTAssertEqual(hWide, round(160.0 / (16.0 / 9.0)))
+        XCTAssertEqual(hSquare, 160)
+        XCTAssertEqual(hTall, round(160.0 / (9.0 / 16.0)))
+    }
+
+    func testThumbnailPipelineL1L2CacheAndBatchMetadata() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("qf-thumb-pipeline-\(UUID().uuidString)", isDirectory: true)
+        let imgDir = root.appendingPathComponent("images", isDirectory: true)
+        let cacheDir = root.appendingPathComponent("cache", isDirectory: true)
+        try FileManager.default.createDirectory(at: imgDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        var urls: [URL] = []
+        for i in 0..<12 {
+            let w = (i % 3 == 0) ? 480 : ((i % 3 == 1) ? 300 : 240)
+            let h = (i % 3 == 0) ? 270 : ((i % 3 == 1) ? 300 : 420)
+            let cg = makeRectImage(width: w, height: h)
+            let data = try ImageExportService.encode(cgImage: cg, options: ImageExportOptions(format: .jpg, mode: .compressed, quality: 0.85))
+            let url = imgDir.appendingPathComponent(String(format: "photo_%02d.jpg", i))
+            try data.write(to: url)
+            urls.append(url)
+        }
+
+        // Parallel batch metadata
+        let batchMeta = ImageViewerService.readGalleryMetadataBatch(urls: urls, includeDimensions: true)
+        XCTAssertEqual(batchMeta.count, 12)
+        XCTAssertEqual(batchMeta[urls[0]]?.pixelWidth, 480)
+        XCTAssertEqual(batchMeta[urls[0]]?.pixelHeight, 270)
+        XCTAssertEqual(batchMeta[urls[2]]?.pixelWidth, 240)
+        XCTAssertEqual(batchMeta[urls[2]]?.pixelHeight, 420)
+
+        // Isolated L1 + L2 Thumbnail Pipeline
+        let pipeline = ImageThumbnailPipeline(diskCacheDirectory: cacheDir)
+        let firstThumb = await pipeline.loadThumbnail(for: urls[0], maxPixelSize: 160)
+        XCTAssertNotNil(firstThumb)
+
+        // L1 synchronous memory hit
+        XCTAssertNotNil(pipeline.cachedThumbnail(for: urls[0], maxPixelSize: 160))
+        XCTAssertNotNil(pipeline.cachedAspectRatio(for: urls[0]))
+
+        // Give async L2 disk write a brief moment, then clear RAM and verify L2 disk reload works
+        try? await Task.sleep(nanoseconds: 200_000_000)
+        pipeline.clearMemoryCaches()
+        XCTAssertNil(pipeline.cachedThumbnail(for: urls[0], maxPixelSize: 160))
+
+        let reloadedFromDisk = await pipeline.loadThumbnail(for: urls[0], maxPixelSize: 160)
+        XCTAssertNotNil(reloadedFromDisk)
+        XCTAssertNotNil(pipeline.cachedThumbnail(for: urls[0], maxPixelSize: 160))
+
+        // Invalidation evicts L1 cache cleanly
+        pipeline.invalidate(url: urls[0])
+        XCTAssertNil(pipeline.cachedThumbnail(for: urls[0], maxPixelSize: 160))
+    }
 }

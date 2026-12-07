@@ -133,6 +133,10 @@ struct ImageViewerView: View {
         }
         .onAppear {
             customBgColor = Color(nsColor: viewModel.backgroundNSColor)
+            viewModel.isExportPanelOpen = showExportPanel
+        }
+        .onChange(of: showExportPanel) { _, isOpen in
+            viewModel.isExportPanelOpen = isOpen
         }
     }
 
@@ -628,7 +632,7 @@ struct ImageViewerView: View {
                         Text("展开全部缩略图")
                             .font(.system(size: 10.5, weight: .semibold))
                             .foregroundStyle(.white.opacity(0.85))
-                        Text("(\(viewModel.imageURLs.count) 张 · 网格/列表)")
+                        Text("(\(viewModel.imageURLs.count) 张 · 网格/瀑布流/列表)")
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.white.opacity(0.5))
                     }
@@ -664,32 +668,29 @@ struct ImageViewerView: View {
                             Button {
                                 viewModel.selectIndex(idx)
                             } label: {
-                                ZStack {
-                                    if let thumb = viewModel.thumbnails[url] {
-                                        Image(decorative: thumb, scale: 1.0)
-                                            .resizable()
-                                            .aspectRatio(contentMode: .fill)
-                                    } else {
-                                        Color.white.opacity(0.08)
-                                        Text(url.pathExtension.uppercased())
-                                            .font(.system(size: 9, weight: .bold, design: .monospaced))
-                                            .foregroundStyle(.secondary)
+                                Color.white.opacity(0.08)
+                                    .frame(width: 62, height: 46)
+                                    .overlay {
+                                        AsyncThumbnailImageView(
+                                            url: url,
+                                            targetPixelSize: 160,
+                                            pipeline: viewModel.thumbnailPipeline,
+                                            contentMode: .fill,
+                                            placeholderIconSize: 12,
+                                            showFormatLabel: true
+                                        )
+                                        .frame(width: 62, height: 46)
                                     }
-                                }
-                                .frame(width: 62, height: 46)
-                                .clipped()
-                                .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
-                                .overlay(
-                                    RoundedRectangle(cornerRadius: 5, style: .continuous)
-                                        .stroke(isSelected ? Color.accentColor : Color.white.opacity(0.15), lineWidth: isSelected ? 2.2 : 0.8)
-                                )
+                                    .clipped()
+                                    .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                                            .stroke(isSelected ? Color.accentColor : Color.white.opacity(0.15), lineWidth: isSelected ? 2.2 : 0.8)
+                                    )
                             }
                             .buttonStyle(.plain)
                             .id(idx)
                             .help(url.lastPathComponent)
-                            .onAppear {
-                                viewModel.requestThumbnailIfNeeded(for: url, targetPixelSize: 180)
-                            }
                         }
                     }
                     .padding(.horizontal, 10)
