@@ -573,12 +573,13 @@ public final class AppSettings: ObservableObject {
         didSet { defaults.set(viewerSlideshowSeconds, forKey: Keys.viewerSlideshowSeconds) }
     }
 
-    @Published public var viewerThumbnailDisplayMode: String {
+    /// Plain UserDefaults-backed setting (intentionally NOT @Published so switching gallery sizes never triggers MainWorkspaceView redraws).
+    public var viewerThumbnailDisplayMode: String {
         didSet { defaults.set(viewerThumbnailDisplayMode, forKey: Keys.viewerThumbnailDisplayMode) }
     }
 
-    /// Raw value of ImageGalleryLayoutStyle: "square" or "waterfall"
-    @Published public var viewerGalleryLayoutStyle: String {
+    /// Raw value of ImageGalleryLayoutStyle: "square" or "waterfall" (intentionally NOT @Published).
+    public var viewerGalleryLayoutStyle: String {
         didSet { defaults.set(viewerGalleryLayoutStyle, forKey: Keys.viewerGalleryLayoutStyle) }
     }
 

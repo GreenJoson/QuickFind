@@ -13,7 +13,10 @@ import UniformTypeIdentifiers
 public final class ImageThumbnailPipeline: @unchecked Sendable {
     public static let shared = ImageThumbnailPipeline()
 
-    public static let standardBuckets: [Int] = [160, 320, 512]
+    /// Unified crisp Retina thumbnail bucket shared across Small / Medium / Large / Waterfall / List / Filmstrip.
+    /// Decoding once into a single 360px bucket guarantees a 100% L1 RAM hit when switching between sizes & layouts!
+    public static let unifiedGalleryMaxPx: Int = 360
+    public static let standardBuckets: [Int] = [360]
 
     private let thumbMemoryCache = NSCache<NSString, CGImage>()
     private let fullImageMemoryCache = NSCache<NSString, CGImage>()
@@ -39,8 +42,8 @@ public final class ImageThumbnailPipeline: @unchecked Sendable {
         let cores = ProcessInfo.processInfo.activeProcessorCount
         self.gate = LIFOConcurrencyGate(maxConcurrent: min(8, max(4, cores)))
 
-        self.thumbMemoryCache.countLimit = 1800
-        self.thumbMemoryCache.totalCostLimit = 192 * 1024 * 1024 // ~192 MB
+        self.thumbMemoryCache.countLimit = 2400
+        self.thumbMemoryCache.totalCostLimit = 256 * 1024 * 1024 // ~256 MB
 
         self.fullImageMemoryCache.countLimit = 12
         self.fullImageMemoryCache.totalCostLimit = 220 * 1024 * 1024 // ~220 MB
@@ -53,55 +56,46 @@ public final class ImageThumbnailPipeline: @unchecked Sendable {
             self.diskCacheDir = caches
                 .appendingPathComponent("QuickFind", isDirectory: true)
                 .appendingPathComponent("ThumbCache", isDirectory: true)
-                .appendingPathComponent("v1", isDirectory: true)
+                .appendingPathComponent("v2", isDirectory: true)
         }
         try? FileManager.default.createDirectory(at: self.diskCacheDir, withIntermediateDirectories: true)
     }
 
     // MARK: - Bucket Quantization
 
-    /// Quantizes requested thumbnail pixel sizes into 3 reusable cache buckets (160 / 320 / 512)
-    /// so Small / Medium / Large / Filmstrip / List maximize cache hit rates.
+    /// Always maps gallery thumbnail requests to the unified crisp 360px cache bucket so switching
+    /// Small <-> Medium <-> Large <-> Waterfall <-> List never triggers re-decoding!
     public static func bucketSize(for requestedMaxPx: Int) -> Int {
-        if requestedMaxPx <= 180 { return 160 }
-        if requestedMaxPx <= 340 { return 320 }
-        return 512
+        unifiedGalleryMaxPx
     }
 
-    // MARK: - L1 Synchronous Lookups (Safe & Instant on Main Thread)
+    // MARK: - L1 Synchronous Lookups (Safe & Zero-Allocation on Main Thread)
+
+    /// Fastest O(1) L1 RAM lookup using pre-standardized path string (avoids `URL.standardizedFileURL` overhead during scroll).
+    public func cachedThumbnail(forPath path: String) -> CGImage? {
+        thumbMemoryCache.object(forKey: path as NSString)
+    }
 
     /// Returns a cached thumbnail immediately with zero disk I/O.
-    /// If an equal or higher-resolution bucket is already in RAM, returns it instantly.
-    public func cachedThumbnail(for url: URL, maxPixelSize: Int) -> CGImage? {
-        let path = url.standardizedFileURL.path
-        let targetBucket = Self.bucketSize(for: maxPixelSize)
-        for b in Self.standardBuckets where b >= targetBucket {
-            if let img = thumbMemoryCache.object(forKey: memoryKey(path: path, bucket: b)) {
-                return img
-            }
-        }
-        return nil
+    public func cachedThumbnail(for url: URL, maxPixelSize: Int = unifiedGalleryMaxPx) -> CGImage? {
+        thumbMemoryCache.object(forKey: url.path as NSString)
+            ?? thumbMemoryCache.object(forKey: url.standardizedFileURL.path as NSString)
     }
 
-    /// Returns any lower-resolution cached thumbnail as an instant placeholder while upgrading to a larger bucket.
+    /// Returns any cached thumbnail placeholder immediately from L1 RAM.
     public func anyCachedThumbnailPlaceholder(for url: URL) -> CGImage? {
-        let path = url.standardizedFileURL.path
-        for b in Self.standardBuckets.reversed() {
-            if let img = thumbMemoryCache.object(forKey: memoryKey(path: path, bucket: b)) {
-                return img
-            }
-        }
-        return nil
+        cachedThumbnail(for: url)
     }
 
     /// Returns cached decoded full-resolution image immediately if present in RAM.
     public func cachedFullImage(for url: URL) -> CGImage? {
-        fullImageMemoryCache.object(forKey: url.standardizedFileURL.path as NSString)
+        fullImageMemoryCache.object(forKey: url.path as NSString)
+            ?? fullImageMemoryCache.object(forKey: url.standardizedFileURL.path as NSString)
     }
 
     /// Returns cached width/height aspect ratio if already known from header or thumbnail decode.
     public func cachedAspectRatio(for url: URL) -> CGFloat? {
-        let path = url.standardizedFileURL.path
+        let path = url.path
         aspectLock.lock()
         let val = aspectRatioByPath[path]
         aspectLock.unlock()
@@ -111,7 +105,7 @@ public final class ImageThumbnailPipeline: @unchecked Sendable {
     public func recordAspectRatio(width: Int, height: Int, for url: URL) {
         guard width > 0, height > 0 else { return }
         let ratio = CGFloat(width) / CGFloat(height)
-        let path = url.standardizedFileURL.path
+        let path = url.path
         aspectLock.lock()
         aspectRatioByPath[path] = ratio
         aspectLock.unlock()
@@ -269,24 +263,22 @@ public final class ImageThumbnailPipeline: @unchecked Sendable {
 
     public func invalidate(url: URL) {
         let path = url.standardizedFileURL.path
-        for b in Self.standardBuckets {
-            thumbMemoryCache.removeObject(forKey: memoryKey(path: path, bucket: b))
-        }
+        thumbMemoryCache.removeObject(forKey: path as NSString)
+        thumbMemoryCache.removeObject(forKey: url.path as NSString)
         fullImageMemoryCache.removeObject(forKey: path as NSString)
+        fullImageMemoryCache.removeObject(forKey: url.path as NSString)
         aspectLock.lock()
         aspectRatioByPath.removeValue(forKey: path)
+        aspectRatioByPath.removeValue(forKey: url.path)
         aspectLock.unlock()
     }
 
     public func migrateCacheEntry(from oldURL: URL, to newURL: URL) {
         let oldPath = oldURL.standardizedFileURL.path
         let newPath = newURL.standardizedFileURL.path
-        for b in Self.standardBuckets {
-            let oldKey = memoryKey(path: oldPath, bucket: b)
-            if let img = thumbMemoryCache.object(forKey: oldKey) {
-                thumbMemoryCache.removeObject(forKey: oldKey)
-                storeInThumbMemory(img, path: newPath, bucket: b)
-            }
+        if let img = thumbMemoryCache.object(forKey: oldPath as NSString) {
+            thumbMemoryCache.removeObject(forKey: oldPath as NSString)
+            storeInThumbMemory(img, path: newPath, bucket: Self.unifiedGalleryMaxPx)
         }
         if let full = fullImageMemoryCache.object(forKey: oldPath as NSString) {
             fullImageMemoryCache.removeObject(forKey: oldPath as NSString)
@@ -307,13 +299,9 @@ public final class ImageThumbnailPipeline: @unchecked Sendable {
 
     // MARK: - Internal Fast Decoding & Disk Persistence
 
-    private func memoryKey(path: String, bucket: Int) -> NSString {
-        "\(path)#\(bucket)" as NSString
-    }
-
     private func storeInThumbMemory(_ image: CGImage, path: String, bucket: Int) {
         let cost = max(1, image.bytesPerRow * image.height)
-        thumbMemoryCache.setObject(image, forKey: memoryKey(path: path, bucket: bucket), cost: cost)
+        thumbMemoryCache.setObject(image, forKey: path as NSString, cost: cost)
     }
 
     private static func decodeCachedThumbnailFile(_ fileURL: URL) -> CGImage? {
