@@ -307,6 +307,7 @@ public final class AppSettings: ObservableObject {
         static let viewerBackgroundHex = "qf.viewer.bgHex"
         static let viewerUseCheckerboard = "qf.viewer.checkerboard"
         static let viewerSlideshowSeconds = "qf.viewer.slideshowSec"
+        static let viewerThumbnailDisplayMode = "qf.viewer.thumbDisplayMode"
     }
 
     public static let defaultExcludedNames: [String] = [
@@ -571,6 +572,10 @@ public final class AppSettings: ObservableObject {
         didSet { defaults.set(viewerSlideshowSeconds, forKey: Keys.viewerSlideshowSeconds) }
     }
 
+    @Published public var viewerThumbnailDisplayMode: String {
+        didSet { defaults.set(viewerThumbnailDisplayMode, forKey: Keys.viewerThumbnailDisplayMode) }
+    }
+
     @Published public var hotkeyRegistrationOK: Bool = true
 
     public var onHotkeyChanged: ((HotkeyPreset) -> Void)?
@@ -687,6 +692,7 @@ public final class AppSettings: ObservableObject {
         self.viewerUseCheckerboard = defaults.object(forKey: Keys.viewerUseCheckerboard) as? Bool ?? false
         let savedSlide = defaults.double(forKey: Keys.viewerSlideshowSeconds)
         self.viewerSlideshowSeconds = savedSlide >= 1.0 ? savedSlide : 3.0
+        self.viewerThumbnailDisplayMode = defaults.string(forKey: Keys.viewerThumbnailDisplayMode) ?? ImageThumbnailDisplayMode.medium.rawValue
     }
 
     public func ensureCaptureSaveDirectoryExists() -> URL {

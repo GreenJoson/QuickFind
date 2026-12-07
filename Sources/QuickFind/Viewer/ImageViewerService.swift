@@ -65,6 +65,122 @@ public struct ViewedImageMetadata: Sendable, Equatable {
     }
 }
 
+public enum ImageThumbnailDisplayMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case small = "small"
+    case medium = "medium"
+    case large = "large"
+    case list = "list"
+
+    public var id: String { rawValue }
+
+    public var title: String {
+        switch self {
+        case .small: return "小"
+        case .medium: return "中"
+        case .large: return "大"
+        case .list: return "列表"
+        }
+    }
+
+    public var symbolName: String {
+        switch self {
+        case .small: return "square.grid.4x3.fill"
+        case .medium: return "square.grid.3x2.fill"
+        case .large: return "square.grid.2x2.fill"
+        case .list: return "list.bullet.rectangle"
+        }
+    }
+
+    public var isGrid: Bool { self != .list }
+
+    /// Preferred tile width in points used for responsive multi-column auto-allocation.
+    public var targetTileWidth: CGFloat {
+        switch self {
+        case .small: return 92
+        case .medium: return 148
+        case .large: return 226
+        case .list: return 48
+        }
+    }
+
+    /// Aspect height ratio relative to tile width (4:3 photo card for clean uniform alignment).
+    public var tileAspectRatio: CGFloat {
+        switch self {
+        case .small: return 1.0
+        case .medium: return 0.78
+        case .large: return 0.74
+        case .list: return 1.0
+        }
+    }
+
+    /// Crisp Retina decode pixel size for thumbnails in this display mode.
+    public var thumbnailDecodeMaxPx: Int {
+        switch self {
+        case .small: return 200
+        case .medium: return 320
+        case .large: return 480
+        case .list: return 120
+        }
+    }
+}
+
+public enum ImageGallerySortField: String, CaseIterable, Identifiable, Sendable {
+    case name = "文件名"
+    case createdAt = "创建时间"
+    case modifiedAt = "修改时间"
+    case fileSize = "大小"
+    case format = "格式"
+    case dimensions = "尺寸"
+
+    public var id: String { rawValue }
+}
+
+public struct ImageGalleryListMetadata: Sendable, Equatable {
+    public let url: URL
+    public let fileName: String
+    public let formatLabel: String
+    public let fileSizeBytes: Int64
+    public let createdAt: Date?
+    public let modifiedAt: Date?
+    public let pixelWidth: Int?
+    public let pixelHeight: Int?
+
+    public var formattedSize: String {
+        ByteCountFormatter.string(fromByteCount: fileSizeBytes, countStyle: .file)
+    }
+
+    public var formattedDimensions: String {
+        if let w = pixelWidth, let h = pixelHeight, w > 0, h > 0 {
+            return "\(w) × \(h)"
+        }
+        return "—"
+    }
+
+    public var pixelArea: Int64 {
+        guard let w = pixelWidth, let h = pixelHeight, w > 0, h > 0 else { return 0 }
+        return Int64(w) * Int64(h)
+    }
+
+    public var formattedCreatedAt: String {
+        Self.formatDate(createdAt)
+    }
+
+    public var formattedModifiedAt: String {
+        Self.formatDate(modifiedAt)
+    }
+
+    private static let dateFormatter: DateFormatter = {
+        let df = DateFormatter()
+        df.dateFormat = "yyyy/MM/dd HH:mm"
+        return df
+    }()
+
+    private static func formatDate(_ date: Date?) -> String {
+        guard let date = date else { return "—" }
+        return dateFormatter.string(from: date)
+    }
+}
+
 public enum ImageViewerService {
     public static let supportedExtensions: Set<String> = [
         "png", "jpg", "jpeg", "webp", "psd", "heic", "heif",
@@ -336,6 +452,42 @@ public enum ImageViewerService {
             height: cgImage.height,
             fileSizeBytes: bytes,
             formatLabel: ext.isEmpty ? "IMG" : ext
+        )
+    }
+
+    /// Computes how many columns fit cleanly inside `availableWidth` for a given thumbnail size preset.
+    /// Automatically adapts as the user resizes the window or toggles sidebars/inspectors.
+    public static func adaptiveGridColumnCount(
+        availableWidth: CGFloat,
+        mode: ImageThumbnailDisplayMode,
+        spacing: CGFloat = 10,
+        horizontalPadding: CGFloat = 14
+    ) -> Int {
+        guard mode.isGrid else { return 1 }
+        let usable = max(120, availableWidth - horizontalPadding * 2)
+        let unit = mode.targetTileWidth + spacing
+        let raw = Int(floor((usable + spacing) / max(1, unit)))
+        let minCols = (mode == .small && usable >= 240) ? 3 : 2
+        return max(minCols, min(14, raw))
+    }
+
+    /// Reads file attributes (size, creation date, modification date, format) and fast header-only pixel dimensions
+    /// without decoding full pixel buffers — suitable for detailed list mode across hundreds of images.
+    public static func readGalleryItemMetadata(url: URL, includeDimensions: Bool = true) -> ImageGalleryListMetadata {
+        let keys: Set<URLResourceKey> = [.fileSizeKey, .creationDateKey, .contentModificationDateKey]
+        let values = try? url.resourceValues(forKeys: keys)
+        let size = Int64(values?.fileSize ?? 0)
+        let ext = url.pathExtension.uppercased()
+        let dims = includeDimensions ? fastReadImageDimensions(url: url) : nil
+        return ImageGalleryListMetadata(
+            url: url,
+            fileName: url.lastPathComponent,
+            formatLabel: ext.isEmpty ? "IMG" : ext,
+            fileSizeBytes: size,
+            createdAt: values?.creationDate,
+            modifiedAt: values?.contentModificationDate,
+            pixelWidth: dims?.width,
+            pixelHeight: dims?.height
         )
     }
 
