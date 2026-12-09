@@ -4,6 +4,19 @@
 
 ---
 
+## [v2.2.6] - 2026-12-09
+
+### 深度 CPU 与内存性能优化 / CPU & Memory Overhaul
+- **彻底解决索引期及后台常驻 CPU 飙升至 150%–280%、内存峰值 3.6GB 与反复重扫的问题**：
+  - **斩断 FSEvents 死循环重扫**：在 `FileIndex.handleFSEvents` 中优先过滤已排除目录（`Library/Caches` / `DerivedData` / `.build` / `node_modules` 等），不再因 `MustScanSubDirs` 触发全盘重扫（改为仅针对非排除目录做有界局部补扫），并对全局重扫加入 30 秒冷却保护；
+  - **低功耗能效核后台扫描**：扫描并发从 8 条高优 `.userInitiated` 性能核线程调整为 3 条 `.background` 低优后台线程（TCC 目录限流为 2 条），大幅降低扫描期 CPU 占用与发热量；
+  - **预编译排除规则零堆分配（`CompiledExclusions`）**：消除遍历百万文件时每文件重复拼接路径产生的数千万次堆内存分配；
+  - **O(1) 交换删除与免整表拷贝**：FSEvents 单文件删除由原先 O(N) 重建 50 万项字典改为 O(1) 尾元素交换，并移除每次事件回调对整个 `pathToIndex` 的整表复制；
+  - **LaunchServices 别名缓存与作用域收敛**：`localizedAppAlias` 仅对顶层应用程序目录查询并缓存结果，消除 `app.quickfind.fsevents` 线程频繁 XPC 阻塞；
+  - **降频节能落盘与单缓冲序列化**：进度快照间隔调整为 2 秒，增量缓存落盘防抖提升至 30 秒（退出时仍同步落盘），且采用单块连续字节缓冲写入 `index_v2.bin`，彻底告别每 1 秒写 60MB 磁盘与 3.6GB 内存峰值。
+
+---
+
 ## [v2.2.5] - 2026-12-09
 
 ### 修复与体验优化 / Fixed & Improved
