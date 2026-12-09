@@ -249,6 +249,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.onMaximizedStateChanged = { [weak self] maximized in
             self?.workspaceState.isWindowMaximized = maximized
         }
+        panel.onFullScreenStateChanged = { [weak self] inFS in
+            self?.workspaceState.isWindowFullScreen = inFS
+        }
         panel.onDidBecomeKey = { [weak self] in
             guard let self = self else { return }
             if self.workspaceState.activeTab == .search || self.workspaceState.activeTab == .translate {

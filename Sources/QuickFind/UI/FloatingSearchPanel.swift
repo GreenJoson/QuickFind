@@ -14,7 +14,7 @@ final class QuickLookPreviewItem: NSObject, QLPreviewItem {
 /// - Green maximize button & titlebar double-click fill 100% of the active screen's `visibleFrame` edge-to-edge (zero margin gap)
 /// - Preserves maximized state and user-dragged size across all sidebar tab switches (`搜索 / 翻译 / 看图 / 截图 / 录屏 / 清理 / 设置`)
 /// - Supports native macOS Full Screen (`⌃⌘F`), Mission Control, Dock, and `⌘ + Tab` switching
-final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
+final class FloatingSearchPanel: NSWindow, NSWindowDelegate, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     private var quickLookURL: URL?
     private weak var previousApp: NSRunningApplication?
     private var preZoomFrame: NSRect?
@@ -27,6 +27,13 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
             }
         }
     }
+    private(set) var isWindowFullScreen: Bool = false {
+        didSet {
+            if isWindowFullScreen != oldValue {
+                onFullScreenStateChanged?(isWindowFullScreen)
+            }
+        }
+    }
 
     var shouldAutoDismissOnResignKey: Bool = true
     var preferredSize: CGSize = WorkspaceTab.search.preferredWindowSize
@@ -36,6 +43,7 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
     var onSelectTab: ((WorkspaceTab) -> Void)?
     var onToggleSidebar: (() -> Void)?
     var onMaximizedStateChanged: ((Bool) -> Void)?
+    var onFullScreenStateChanged: ((Bool) -> Void)?
 
     init(contentView: NSView) {
         let initialSize = WorkspaceTab.search.preferredWindowSize
@@ -48,9 +56,13 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
 
         self.titleVisibility = .hidden
         self.titlebarAppearsTransparent = true
-        self.standardWindowButton(.closeButton)?.isHidden = true
-        self.standardWindowButton(.miniaturizeButton)?.isHidden = true
-        self.standardWindowButton(.zoomButton)?.isHidden = true
+        // Use REAL macOS native traffic light buttons (Close / Minimize / Full Screen + hover tiling menu!)
+        // Attach a compact transparent toolbar so macOS vertically centers the native traffic lights inside our 38pt titlebar.
+        let compactToolbar = NSToolbar(identifier: "QuickFindUnifiedTitlebar")
+        compactToolbar.showsBaselineSeparator = false
+        self.toolbar = compactToolbar
+        self.toolbarStyle = .unifiedCompact
+        self.delegate = self
 
         self.minSize = NSSize(width: 780, height: 500)
         self.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
@@ -110,7 +122,17 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
     }
 
     @objc private func handleFullScreenTransition() {
+        isWindowFullScreen = styleMask.contains(.fullScreen)
         updateMaximizedFlagFromCurrentFrame()
+    }
+
+    /// Intercepts native macOS red close button so closing hides cleanly to the top status bar instead of terminating.
+    func windowShouldClose(_ sender: NSWindow) -> Bool {
+        if styleMask.contains(.fullScreen) {
+            toggleFullScreen(nil)
+        }
+        dismissPanel(restorePreviousApp: true)
+        return false
     }
 
     private func setFrameProgrammatically(_ newFrame: NSRect, display: Bool, animate: Bool = false) {
@@ -119,13 +141,20 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
         setFrame(newFrame, display: display, animate: animate)
     }
 
+    private func effectiveMaxFrame(on targetScreen: NSScreen?) -> NSRect? {
+        guard let screen = targetScreen ?? self.screen ?? NSScreen.main else { return nil }
+        return constrainFrameRect(screen.visibleFrame, to: screen)
+    }
+
     private func updateMaximizedFlagFromCurrentFrame() {
-        if styleMask.contains(.fullScreen) {
+        let inFS = styleMask.contains(.fullScreen)
+        isWindowFullScreen = inFS
+        if inFS {
             isWindowMaximized = true
             return
         }
-        guard let vf = (self.screen ?? NSScreen.main)?.visibleFrame else { return }
-        let fillsVisible = abs(frame.width - vf.width) <= 4 && abs(frame.height - vf.height) <= 4
+        guard let effectiveMax = effectiveMaxFrame(on: self.screen) else { return }
+        let fillsVisible = abs(frame.width - effectiveMax.width) <= 8 && abs(frame.height - effectiveMax.height) <= 8
         isWindowMaximized = fillsVisible
     }
 
@@ -234,8 +263,8 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
         }
     }
 
-    /// Green traffic light & titlebar double-click: fills 100% of the visible screen edge-to-edge (zero margin gap)
-    /// or restores the previous window frame cleanly.
+    /// Titlebar double-click (and Option+Green): fills 100% of the active display's constrained visible area
+    /// (works reliably on both primary and secondary monitors!) or restores the previous window frame.
     func toggleZoomWorkspace() {
         if styleMask.contains(.fullScreen) {
             toggleFullScreen(nil)
@@ -243,9 +272,11 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
         }
 
         let targetScreen = self.screen ?? NSScreen.main
-        guard let vf = targetScreen?.visibleFrame else { return }
+        guard let vf = targetScreen?.visibleFrame,
+              let effectiveMax = effectiveMaxFrame(on: targetScreen) else { return }
 
-        let alreadyMax = isWindowMaximized || (abs(frame.width - vf.width) <= 4 && abs(frame.height - vf.height) <= 4)
+        let alreadyMax = isWindowMaximized
+            || (abs(frame.width - effectiveMax.width) <= 8 && abs(frame.height - effectiveMax.height) <= 8)
         if alreadyMax {
             isWindowMaximized = false
             if let restore = preZoomFrame {
@@ -261,7 +292,7 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
         } else {
             preZoomFrame = frame
             hasUserAdjustedFrame = true
-            setFrameProgrammatically(vf, display: true, animate: true)
+            setFrameProgrammatically(effectiveMax, display: true, animate: true)
             isWindowMaximized = true
         }
     }

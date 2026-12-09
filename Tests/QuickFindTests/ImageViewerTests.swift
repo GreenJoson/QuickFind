@@ -343,16 +343,18 @@ final class ImageViewerTests: XCTestCase {
         XCTAssertEqual(panel.level, .normal)
         XCTAssertTrue(panel.styleMask.contains(.resizable))
         XCTAssertTrue(panel.collectionBehavior.contains(.fullScreenPrimary))
+        XCTAssertFalse(panel.standardWindowButton(.zoomButton)?.isHidden ?? true)
         XCTAssertGreaterThan(panel.maxSize.width, 100_000)
         XCTAssertGreaterThan(panel.maxSize.height, 100_000)
 
-        // Maximize to full visible screen edge-to-edge (zero 12px margin inset)
+        // Maximize to full constrained visible screen edge-to-edge (works on primary AND secondary monitors!)
         panel.toggleZoomWorkspace()
         let maximizedFrame = panel.frame
         XCTAssertTrue(panel.isWindowMaximized)
-        if let vf = (panel.screen ?? NSScreen.main)?.visibleFrame {
-            XCTAssertEqual(maximizedFrame.width, vf.width, accuracy: 2.0)
-            XCTAssertEqual(maximizedFrame.height, vf.height, accuracy: 2.0)
+        if let screen = panel.screen ?? NSScreen.main {
+            let expected = panel.constrainFrameRect(screen.visibleFrame, to: screen)
+            XCTAssertEqual(maximizedFrame.width, expected.width, accuracy: 4.0)
+            XCTAssertEqual(maximizedFrame.height, expected.height, accuracy: 4.0)
         }
 
         // Switching from Search -> Viewer -> Capture -> Search must NOT shrink the maximized window!

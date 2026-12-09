@@ -19,6 +19,7 @@ public final class WorkspaceState: ObservableObject {
 
     @Published public var focusToken: Int = 0
     @Published public var isWindowMaximized: Bool = false
+    @Published public var isWindowFullScreen: Bool = false
     public var onTabChanged: ((WorkspaceTab) -> Void)?
     public var onRequestHideWindow: (() -> Void)?
     public var onRequestMinimizeWindow: (() -> Void)?
@@ -48,8 +49,6 @@ struct MainWorkspaceView: View {
     @ObservedObject var cleanerViewModel: CleanerViewModel
     @ObservedObject var settings: AppSettings
 
-    @State private var hoverTrafficLights: Bool = false
-
     var body: some View {
         let cornerRadius: CGFloat = workspace.isWindowMaximized ? 0 : 12
         VStack(spacing: 0) {
@@ -78,34 +77,12 @@ struct MainWorkspaceView: View {
             WindowDragHandle()
 
             HStack(spacing: 12) {
-                // Classic macOS Red / Yellow / Green Traffic Lights
-                HStack(spacing: 7) {
-                    trafficLightDot(
-                        color: Color(red: 1.0, green: 0.37, blue: 0.34),
-                        symbol: "xmark",
-                        tooltip: "关闭窗口并自动收起到顶部状态栏 (⌘W)"
-                    ) {
-                        workspace.onRequestHideWindow?()
-                    }
-
-                    trafficLightDot(
-                        color: Color(red: 1.0, green: 0.74, blue: 0.18),
-                        symbol: "minus",
-                        tooltip: "缩小窗口 / 收起到顶部状态栏"
-                    ) {
-                        workspace.onRequestMinimizeWindow?()
-                    }
-
-                    trafficLightDot(
-                        color: Color(red: 0.16, green: 0.79, blue: 0.26),
-                        symbol: "plus",
-                        tooltip: "最大化铺满屏幕 / 还原窗口（双击标题栏也可切换，⌃⌘F 原生全屏）"
-                    ) {
-                        workspace.onRequestZoomWindow?()
-                    }
-                }
-                .onHover { hovering in
-                    hoverTrafficLights = hovering
+                // Reserve leading space for REAL macOS native Red / Yellow / Green traffic light buttons
+                // (so clicking Green enters native macOS Full Screen & hovering shows native window tiling!)
+                if !workspace.isWindowFullScreen {
+                    Color.clear
+                        .frame(width: 66, height: 1)
+                        .allowsHitTesting(false)
                 }
 
                 Button {
@@ -172,32 +149,6 @@ struct MainWorkspaceView: View {
         }
         .frame(height: 38)
         .background(Color.primary.opacity(0.025))
-    }
-
-    private func trafficLightDot(
-        color: Color,
-        symbol: String,
-        tooltip: String,
-        action: @escaping () -> Void
-    ) -> some View {
-        Button(action: action) {
-            ZStack {
-                Circle()
-                    .fill(color)
-                    .frame(width: 12.5, height: 12.5)
-                    .overlay(
-                        Circle()
-                            .stroke(Color.black.opacity(0.14), lineWidth: 0.6)
-                    )
-                if hoverTrafficLights {
-                    Image(systemName: symbol)
-                        .font(.system(size: 7, weight: .black))
-                        .foregroundStyle(Color.black.opacity(0.62))
-                }
-            }
-        }
-        .buttonStyle(.plain)
-        .help(tooltip)
     }
 
     private var activeSubtitle: String {
