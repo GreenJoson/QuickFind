@@ -18,10 +18,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var pendingExternalOpenURLs: [URL] = []
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        NSApp.setActivationPolicy(.accessory)
+        let settings = AppSettings.shared
+        _ = syncActivationPolicy(windowVisible: false)
         setupMainMenu()
 
-        let settings = AppSettings.shared
         fileIndex = FileIndex(config: settings.snapshotConfig())
         workspaceState = WorkspaceState()
         searchViewModel = SearchViewModel(fileIndex: fileIndex, settings: settings)
@@ -66,8 +66,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        presentTab(workspaceState.activeTab)
+        if let panel = mainPanel, panel.isVisible {
+            panel.bringToFrontPreservingFrame()
+        } else {
+            presentTab(workspaceState.activeTab)
+        }
         return true
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        if let panel = mainPanel, panel.isVisible {
+            panel.orderFront(nil)
+            if !panel.isKeyWindow {
+                panel.makeKey()
+            }
+        }
+    }
+
+    /// Dynamically updates macOS Dock & ⌘+Tab App Switcher visibility according to `AppSettings.shared.dockVisibilityMode`.
+    /// Returns `true` when transitioning from `.accessory` into `.regular`.
+    @discardableResult
+    private func syncActivationPolicy(windowVisible: Bool) -> Bool {
+        let shouldShow = AppSettings.shared.dockVisibilityMode.shouldShowInDockAndSwitcher(windowVisible: windowVisible)
+        let target: NSApplication.ActivationPolicy = shouldShow ? .regular : .accessory
+        let current = NSApp.activationPolicy()
+        guard current != target else { return false }
+        NSApp.setActivationPolicy(target)
+        return target == .regular
     }
 
     // MARK: - Wiring
@@ -189,6 +214,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settings.onAutoReindexIntervalChanged = { [weak self] minutes in
             self?.fileIndex.configureAutoReindex(minutes: minutes)
         }
+        settings.onDockVisibilityModeChanged = { [weak self] _ in
+            guard let self = self else { return }
+            let isVisible = self.mainPanel?.isVisible ?? false
+            let becameRegular = self.syncActivationPolicy(windowVisible: isVisible)
+            if becameRegular && isVisible {
+                DispatchQueue.main.async { [weak self] in
+                    NSApp.activate(ignoringOtherApps: true)
+                    self?.mainPanel?.makeKeyAndOrderFront(nil)
+                }
+            }
+        }
     }
 
     // MARK: - Panel & Window Management
@@ -221,17 +257,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.onToggleSidebar = { [weak self] in
             self?.workspaceState.toggleSidebar()
         }
+        panel.onDismissed = { [weak self] in
+            self?.syncActivationPolicy(windowVisible: false)
+        }
         mainPanel = panel
     }
 
     private func presentTab(_ tab: WorkspaceTab) {
-        if workspaceState.activeTab != tab {
+        let wasVisible = mainPanel?.isVisible ?? false
+        let wasSameTab = (workspaceState.activeTab == tab)
+        if !wasSameTab {
             workspaceState.activeTab = tab
         } else {
             if tab == .search { searchViewModel.isTranslationMode = false }
             if tab == .translate { searchViewModel.isTranslationMode = true }
         }
-        mainPanel?.presentOnActiveScreen(for: tab)
+
+        // Register in Dock & ⌘+Tab BEFORE activating the window so WindowServer adds QuickFind to the switcher immediately!
+        let becameRegular = syncActivationPolicy(windowVisible: true)
+
+        if wasVisible && wasSameTab && !tab.autoDismissesOnResignKey {
+            mainPanel?.bringToFrontPreservingFrame()
+        } else {
+            mainPanel?.presentOnActiveScreen(for: tab)
+        }
+
+        if becameRegular {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, let panel = self.mainPanel, panel.isVisible else { return }
+                NSApp.activate(ignoringOtherApps: true)
+                panel.makeKeyAndOrderFront(nil)
+                panel.makeMain()
+            }
+        }
+
         if tab == .search || tab == .translate {
             workspaceState.bumpFocus()
         }

@@ -130,6 +130,17 @@ struct SettingsView: View {
             }
 
             Section("系统与性能") {
+                Picker("程序坞 (Dock) 与 ⌘Tab 显示", selection: $settings.dockVisibilityMode) {
+                    ForEach(DockVisibilityMode.allCases) { mode in
+                        Text(mode.displayName).tag(mode)
+                    }
+                }
+                .pickerStyle(.menu)
+
+                Text("推荐「打开窗口时显示」：使用看图预览/截图/录屏/清理等界面时，自动出现在底部程序坞与 ⌘ + Tab 切换器中，切去其他软件随时可点回；关闭窗口后自动收回状态栏不占程序坞。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+
                 Toggle("开机自动启动", isOn: Binding(
                     get: { settings.launchAtLoginEnabled },
                     set: { newValue in

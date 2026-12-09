@@ -65,12 +65,26 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
         preferredSize = tab.preferredWindowSize
 
         // Quick Spotlight tabs float above fullscreen apps and allow background dragging;
-        // Studio tabs use normal level & disable background drag so drawing/trimming NEVER moves the window!
+        // Studio/Viewer tabs use normal level & managed cycle behavior so Dock, ⌘+Tab, and Mission Control treat them as first-class windows!
         self.level = tab.autoDismissesOnResignKey ? .popUpMenu : .normal
+        self.collectionBehavior = tab.autoDismissesOnResignKey
+            ? [.canJoinAllSpaces, .fullScreenAuxiliary]
+            : [.managed, .participatesInCycle, .fullScreenAuxiliary]
         self.isMovableByWindowBackground = tab.autoDismissesOnResignKey
 
         guard isVisible else { return }
         resizeKeepingCentered(to: tab.preferredWindowSize, animate: animateResize)
+    }
+
+    /// Brings an already-visible window straight back to front without altering its position, size, or zoom
+    /// (used when returning via Dock click or ⌘+Tab).
+    func bringToFrontPreservingFrame() {
+        NSApp.activate(ignoringOtherApps: true)
+        if isMiniaturized {
+            deminiaturize(nil)
+        }
+        makeKeyAndOrderFront(nil)
+        makeMain()
     }
 
     func presentOnActiveScreen(for tab: WorkspaceTab? = nil) {
@@ -78,6 +92,9 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
             shouldAutoDismissOnResignKey = tab.autoDismissesOnResignKey
             preferredSize = tab.preferredWindowSize
             self.level = tab.autoDismissesOnResignKey ? .popUpMenu : .normal
+            self.collectionBehavior = tab.autoDismissesOnResignKey
+                ? [.canJoinAllSpaces, .fullScreenAuxiliary]
+                : [.managed, .participatesInCycle, .fullScreenAuxiliary]
             self.isMovableByWindowBackground = tab.autoDismissesOnResignKey
         }
 
