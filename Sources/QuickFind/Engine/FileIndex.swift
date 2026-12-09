@@ -354,8 +354,8 @@ public final class FileIndex: @unchecked Sendable {
                         return true
                     }
                 }
-                if !liveAdds.isEmpty {
-                    // Merge live FSEvents additions AND updates (post-deletion recreations are cleanly layered on top!)
+                if !liveAdds.isEmpty && (markComplete || commitCheckpoint) {
+                    // Merge live FSEvents additions AND updates once the scan reaches a stable milestone
                     var indexByPath: [String: Int] = Dictionary(minimumCapacity: mergedSnapshot.count)
                     for (idx, item) in mergedSnapshot.enumerated() {
                         indexByPath[item.path] = idx
@@ -408,25 +408,30 @@ public final class FileIndex: @unchecked Sendable {
                 publishProgress(false, false, false)
             }
 
-            // Step 2: Low-impact background BFS (max 3 Efficiency-core workers so CPU stays quiet and cool!)
+            // Step 2: Fixed 3-worker background pool (zero GCD thread explosion, quiet E-core CPU usage!)
             if !expandedFastDirs.isEmpty {
                 let fastGroup = DispatchGroup()
-                let semaphore = DispatchSemaphore(value: 3)
-                for dirPath in expandedFastDirs {
-                    if isCancelled() { break }
+                let cursorLock = NSLock()
+                var nextIdx = 0
+                let dirs = expandedFastDirs
+                let workerCount = min(3, dirs.count)
+                for _ in 0..<workerCount {
                     fastGroup.enter()
                     DispatchQueue.global(qos: .background).async {
-                        semaphore.wait()
-                        defer {
-                            semaphore.signal()
-                            fastGroup.leave()
+                        defer { fastGroup.leave() }
+                        while !isCancelled() {
+                            cursorLock.lock()
+                            let myIdx = nextIdx
+                            nextIdx += 1
+                            cursorLock.unlock()
+                            guard myIdx < dirs.count else { break }
+                            Self.scanDirectoryBFS(
+                                root: dirs[myIdx],
+                                exclusions: exclusions,
+                                isCancelled: isCancelled,
+                                onBatch: absorbBatch
+                            )
                         }
-                        Self.scanDirectoryBFS(
-                            root: dirPath,
-                            exclusions: exclusions,
-                            isCancelled: isCancelled,
-                            onBatch: absorbBatch
-                        )
                     }
                 }
                 fastGroup.wait()
@@ -438,26 +443,31 @@ public final class FileIndex: @unchecked Sendable {
             let noTCC = discovery.tccDirs.isEmpty
             publishProgress(true, noTCC, noTCC)
 
-            // Step 3: Throttled background workers (max 2 concurrent) for TCC-protected folders
+            // Step 3: Fixed 2-worker background pool for TCC-protected folders
             if !discovery.tccDirs.isEmpty {
                 let tccGroup = DispatchGroup()
-                let tccSemaphore = DispatchSemaphore(value: 2)
-                for dirPath in discovery.tccDirs {
-                    if isCancelled() { break }
+                let tccLock = NSLock()
+                var nextTCCIdx = 0
+                let tccDirs = discovery.tccDirs
+                let tccWorkers = min(2, tccDirs.count)
+                for _ in 0..<tccWorkers {
                     tccGroup.enter()
                     DispatchQueue.global(qos: .background).async {
-                        tccSemaphore.wait()
-                        defer {
-                            tccSemaphore.signal()
-                            tccGroup.leave()
+                        defer { tccGroup.leave() }
+                        while !isCancelled() {
+                            tccLock.lock()
+                            let myIdx = nextTCCIdx
+                            nextTCCIdx += 1
+                            tccLock.unlock()
+                            guard myIdx < tccDirs.count else { break }
+                            Self.scanDirectoryBFS(
+                                root: tccDirs[myIdx],
+                                exclusions: exclusions,
+                                isCancelled: isCancelled,
+                                onBatch: absorbBatch
+                            )
+                            publishProgress(false, false, false)
                         }
-                        Self.scanDirectoryBFS(
-                            root: dirPath,
-                            exclusions: exclusions,
-                            isCancelled: isCancelled,
-                            onBatch: absorbBatch
-                        )
-                        publishProgress(false, false, false)
                     }
                 }
 
@@ -662,10 +672,11 @@ public final class FileIndex: @unchecked Sendable {
     public func entry(for path: String) -> FileEntry? {
         lock.lock()
         defer { lock.unlock() }
+        // Strict O(1) lookup — never fall back to an O(N) linear scan of 1M+ entries on the Main Thread!
         if let idx = pathToIndex[path], idx < entries.count {
             return entries[idx]
         }
-        return entries.first { $0.path == path }
+        return nil
     }
 
     public func currentStats() -> Stats {

@@ -381,6 +381,8 @@ public final class AppSettings: ObservableObject {
         "Library/Mail",
         "Library/Messages",
         "Library/Safari",
+        "Library/pnpm",
+        "Library/Python",
         "Movies/CapCut/User Data/Cache",
         "go/pkg",
         "Parallels"
@@ -665,6 +667,14 @@ public final class AppSettings: ObservableObject {
                 defaults.set(false, forKey: Keys.captureHideMainWindow)
             }
             defaults.set(4, forKey: Keys.defaultsVersion)
+        }
+        if savedVersion < 5 {
+            var subs = defaults.stringArray(forKey: Keys.excludedSubpaths) ?? Self.defaultExcludedSubpaths
+            for extra in ["Library/pnpm", "Library/Python"] where !subs.contains(extra) {
+                subs.append(extra)
+            }
+            defaults.set(subs, forKey: Keys.excludedSubpaths)
+            defaults.set(5, forKey: Keys.defaultsVersion)
         }
 
         self.indexedPaths = defaults.stringArray(forKey: Keys.indexedPaths) ?? [home]
