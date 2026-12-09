@@ -16,7 +16,7 @@ public struct FSEventRecord: Sendable {
 public final class FSEventsWatcher: @unchecked Sendable {
     private var stream: FSEventStreamRef?
     private let lifecycleQueue = DispatchQueue(label: "app.quickfind.fsevents.lifecycle", qos: .utility)
-    private let queue = DispatchQueue(label: "app.quickfind.fsevents", qos: .utility)
+    private let queue = DispatchQueue(label: "app.quickfind.fsevents", qos: .background)
     private let onEvents: @Sendable ([FSEventRecord]) -> Void
     private var isStoppedForShutdown = false
 
@@ -84,7 +84,7 @@ public final class FSEventsWatcher: @unchecked Sendable {
                 &context,
                 existingPaths as CFArray,
                 sinceWhen,
-                0.20,
+                0.35,
                 flags
             ) else {
                 return false

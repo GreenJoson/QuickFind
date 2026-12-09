@@ -17,7 +17,7 @@ private final class ScanAccumulator: @unchecked Sendable {
         lock.unlock()
     }
 
-    func snapshotIfDue(force: Bool, minInterval: CFAbsoluteTime = 0.4) -> [FileEntry]? {
+    func snapshotIfDue(force: Bool, minInterval: CFAbsoluteTime = 2.0) -> [FileEntry]? {
         let now = CFAbsoluteTimeGetCurrent()
         lock.lock()
         defer { lock.unlock() }
@@ -26,6 +26,40 @@ private final class ScanAccumulator: @unchecked Sendable {
         }
         lastPublishTime = now
         return items
+    }
+}
+
+/// Pre-compiled exclusion patterns so scanning 500K+ files performs ZERO heap String allocations per file!
+private struct CompiledExclusions: Sendable {
+    let excludedNames: Set<String>
+    let excludedSuffixes: [String]
+    let excludedInfixes: [String]
+    let includeHiddenFiles: Bool
+
+    init(config: IndexConfig) {
+        self.excludedNames = config.excludedNames
+        var suffixes: [String] = []
+        var infixes: [String] = []
+        suffixes.reserveCapacity(config.excludedSubpaths.count)
+        infixes.reserveCapacity(config.excludedSubpaths.count)
+        for sub in config.excludedSubpaths where !sub.isEmpty {
+            let trimmed = sub.hasPrefix("/") ? String(sub.dropFirst()) : sub
+            suffixes.append("/" + trimmed)
+            infixes.append("/" + trimmed + "/")
+        }
+        self.excludedSuffixes = suffixes
+        self.excludedInfixes = infixes
+        self.includeHiddenFiles = config.includeHiddenFiles
+    }
+
+    @inline(__always)
+    func isExcludedSubpath(_ path: String) -> Bool {
+        for i in 0..<excludedSuffixes.count {
+            if path.hasSuffix(excludedSuffixes[i]) || path.contains(excludedInfixes[i]) {
+                return true
+            }
+        }
+        return false
     }
 }
 
@@ -47,7 +81,7 @@ public final class FileIndex: @unchecked Sendable {
     private var liveAdditionsDuringScan: [String: FileEntry] = [:]
     private var currentConfig: IndexConfig
 
-    private let scanQueue = DispatchQueue(label: "app.quickfind.scan", qos: .utility)
+    private let scanQueue = DispatchQueue(label: "app.quickfind.scan", qos: .background)
     private let searchQueue = DispatchQueue(label: "app.quickfind.search", qos: .userInteractive)
     private let persistenceQueue = DispatchQueue(label: "app.quickfind.persist", qos: .background)
 
@@ -56,6 +90,19 @@ public final class FileIndex: @unchecked Sendable {
     private var scanGeneration: UInt64 = 0
     private var searchGeneration: UInt64 = 0
     private var pendingPersistWorkItem: DispatchWorkItem?
+    private var lastFullScanTriggeredAt: CFAbsoluteTime = 0
+
+    private static let appAliasCacheLock = NSLock()
+    private static var appAliasCache: [String: String?] = [:]
+    private static let topLevelAppDirs: Set<String> = {
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        return [
+            "/Applications",
+            "/System/Applications",
+            "/System/Applications/Utilities",
+            home + "/Applications"
+        ]
+    }()
 
     public var onStatsChanged: (@Sendable (Stats) -> Void)?
 
@@ -226,6 +273,7 @@ public final class FileIndex: @unchecked Sendable {
         let needsWatcherRetry = !watcherActive
         scanGeneration &+= 1
         let gen = scanGeneration
+        lastFullScanTriggeredAt = CFAbsoluteTimeGetCurrent()
         isCheckpointComplete = false
         isReplayingHistory = false
         scanWorkersActive = true
@@ -256,11 +304,13 @@ public final class FileIndex: @unchecked Sendable {
                 return cancelled
             }
 
+            let exclusions = CompiledExclusions(config: activeConfig)
+
             // Step 1: Discover top-level entries & split fast user dirs vs TCC-protected dirs
-            let discovery = Self.discoverTopLevel(config: activeConfig, isCancelled: isCancelled)
+            let discovery = Self.discoverTopLevel(config: activeConfig, exclusions: exclusions, isCancelled: isCancelled)
             guard !isCancelled() else { return }
 
-            // Expand one level inside fastDirs so large folders like ~/Projects split across all CPU cores!
+            // Expand one level inside fastDirs so large folders like ~/Projects split cleanly across background workers
             var expandedFastDirs: [String] = []
             var initialEntries = discovery.rootEntries
             // Always include installed macOS Applications (/Applications, /System/Applications, ~/Applications)
@@ -273,7 +323,8 @@ public final class FileIndex: @unchecked Sendable {
                 }
             }
             for fastDir in discovery.fastDirs {
-                let (children, subDirs) = Self.listSingleDirectory(dirPath: fastDir, config: activeConfig)
+                if isCancelled() { return }
+                let (children, subDirs) = Self.listSingleDirectory(dirPath: fastDir, exclusions: exclusions)
                 initialEntries.append(contentsOf: children)
                 expandedFastDirs.append(contentsOf: subDirs)
             }
@@ -346,8 +397,8 @@ public final class FileIndex: @unchecked Sendable {
                 self.lock.unlock()
 
                 self.notifyStats()
-                if commitCheckpoint || markComplete || force {
-                    self.scheduleSaveCacheToDisk()
+                if commitCheckpoint || markComplete {
+                    self.scheduleSaveCacheToDisk(delay: 2.0)
                 }
             }
 
@@ -357,14 +408,14 @@ public final class FileIndex: @unchecked Sendable {
                 publishProgress(false, false, false)
             }
 
-            // Step 2: Parallel zero-lstat BFS across expanded fast directories (Projects/*, Data/*, etc.)
+            // Step 2: Low-impact background BFS (max 3 Efficiency-core workers so CPU stays quiet and cool!)
             if !expandedFastDirs.isEmpty {
                 let fastGroup = DispatchGroup()
-                let semaphore = DispatchSemaphore(value: 8)
+                let semaphore = DispatchSemaphore(value: 3)
                 for dirPath in expandedFastDirs {
                     if isCancelled() { break }
                     fastGroup.enter()
-                    DispatchQueue.global(qos: .userInitiated).async {
+                    DispatchQueue.global(qos: .background).async {
                         semaphore.wait()
                         defer {
                             semaphore.signal()
@@ -372,7 +423,7 @@ public final class FileIndex: @unchecked Sendable {
                         }
                         Self.scanDirectoryBFS(
                             root: dirPath,
-                            config: activeConfig,
+                            exclusions: exclusions,
                             isCancelled: isCancelled,
                             onBatch: absorbBatch
                         )
@@ -383,25 +434,30 @@ public final class FileIndex: @unchecked Sendable {
 
             guard !isCancelled() else { return }
 
-            // Fast user directories (Projects, Data, etc.) are now 100% indexed & cached!
+            // Fast user directories (Projects, Data, etc.) are now 100% indexed!
             let noTCC = discovery.tccDirs.isEmpty
             publishProgress(true, noTCC, noTCC)
 
-            // Step 3: Isolated detached workers for TCC-protected folders (Desktop, Documents, Downloads, Movies, Music, Pictures, Library)
+            // Step 3: Throttled background workers (max 2 concurrent) for TCC-protected folders
             if !discovery.tccDirs.isEmpty {
                 let tccGroup = DispatchGroup()
+                let tccSemaphore = DispatchSemaphore(value: 2)
                 for dirPath in discovery.tccDirs {
                     if isCancelled() { break }
                     tccGroup.enter()
-                    DispatchQueue.global(qos: .utility).async {
-                        defer { tccGroup.leave() }
+                    DispatchQueue.global(qos: .background).async {
+                        tccSemaphore.wait()
+                        defer {
+                            tccSemaphore.signal()
+                            tccGroup.leave()
+                        }
                         Self.scanDirectoryBFS(
                             root: dirPath,
-                            config: activeConfig,
+                            exclusions: exclusions,
                             isCancelled: isCancelled,
                             onBatch: absorbBatch
                         )
-                        publishProgress(true, false, false)
+                        publishProgress(false, false, false)
                     }
                 }
 
@@ -645,30 +701,61 @@ public final class FileIndex: @unchecked Sendable {
     private func pruneMissingPaths(_ paths: [String]) {
         guard !paths.isEmpty else { return }
         let missingSet = Set(paths)
-        let dirPrefixes = paths.map { $0 + "/" }
 
         lock.lock()
         let beforeCount = entries.count
-        entries.removeAll { item in
-            if missingSet.contains(item.path) { return true }
-            for prefix in dirPrefixes where item.path.hasPrefix(prefix) {
-                return true
+        var dirPrefixes: [String] = []
+
+        // Fast O(1) swap-remove for known leaf files; only collect prefixes if an entry was a directory or unindexed.
+        for p in missingSet {
+            if let idx = pathToIndex[p], idx < entries.count {
+                let wasDir = entries[idx].isDirectory
+                if wasDir {
+                    dirPrefixes.append(p + "/")
+                }
+                removeEntryBySwapLocked(at: idx, path: p)
+            } else {
+                dirPrefixes.append(p + "/")
             }
-            return false
         }
+
+        if !dirPrefixes.isEmpty {
+            let countBeforeDirPrune = entries.count
+            entries.removeAll { item in
+                if missingSet.contains(item.path) { return true }
+                for prefix in dirPrefixes where item.path.hasPrefix(prefix) {
+                    return true
+                }
+                return false
+            }
+            if entries.count != countBeforeDirPrune {
+                pathToIndex.removeAll(keepingCapacity: true)
+                for (idx, item) in entries.enumerated() {
+                    pathToIndex[item.path] = idx
+                }
+            }
+        }
+
         let changed = entries.count != beforeCount
-        if changed {
-            pathToIndex.removeAll(keepingCapacity: true)
-            for (idx, item) in entries.enumerated() {
-                pathToIndex[item.path] = idx
-            }
-        }
         lock.unlock()
 
         if changed {
             notifyStats()
-            scheduleSaveCacheToDisk()
+            scheduleSaveCacheToDisk(delay: 30.0)
         }
+    }
+
+    /// O(1) swap-with-last removal while holding `lock`, avoiding O(N) array shifts and 500K-entry dictionary rebuilds!
+    @inline(__always)
+    private func removeEntryBySwapLocked(at idx: Int, path: String) {
+        pathToIndex.removeValue(forKey: path)
+        let lastIdx = entries.count - 1
+        if idx != lastIdx {
+            let moved = entries[lastIdx]
+            entries[idx] = moved
+            pathToIndex[moved.path] = idx
+        }
+        entries.removeLast()
     }
 
     // MARK: - Incremental FSEvents Updates (O(1) per file, zero redundant tree re-scans!)
@@ -678,13 +765,21 @@ public final class FileIndex: @unchecked Sendable {
         let mustScanFlag = UInt32(kFSEventStreamEventFlagMustScanSubDirs)
         let wrappedFlag = UInt32(kFSEventStreamEventFlagEventIdsWrapped)
         let rootChangedFlag = UInt32(kFSEventStreamEventFlagRootChanged)
-        let droppedFlags = UInt32(
+        let globalDroppedFlags = UInt32(
             kFSEventStreamEventFlagKernelDropped
             | kFSEventStreamEventFlagUserDropped
             | kFSEventStreamEventFlagEventIdsWrapped
             | kFSEventStreamEventFlagRootChanged
-            | kFSEventStreamEventFlagMustScanSubDirs
         )
+
+        lock.lock()
+        let config = currentConfig
+        let isCurrentlyScanning = scanWorkersActive
+        let sinceLastFullScan = CFAbsoluteTimeGetCurrent() - lastFullScanTriggeredAt
+        lock.unlock()
+
+        let exclusions = CompiledExclusions(config: config)
+        let rootsSet = Set(config.roots.map { ($0 as NSString).standardizingPath })
 
         var maxSeenId: UInt64 = 0
         var needsFullRescan = false
@@ -692,39 +787,57 @@ public final class FileIndex: @unchecked Sendable {
         var sawRootChanged = false
         var sawHistoryDone = false
 
+        // Deduplicate non-excluded paths FIRST so noisy build/cache directories (DerivedData/.build/Caches/node_modules)
+        // NEVER trigger full-disk rescans or heavy stat/dictionary work!
+        var mergedFlagsByPath: [String: UInt32] = [:]
+        mergedFlagsByPath.reserveCapacity(min(records.count, 512))
+
         for rec in records {
             if rec.eventId > maxSeenId && rec.eventId != UInt64(kFSEventStreamEventIdSinceNow) {
                 maxSeenId = rec.eventId
             }
             if (rec.flags & historyDoneFlag) != 0 {
                 sawHistoryDone = true
+                continue
             }
             if (rec.flags & wrappedFlag) != 0 {
                 sawWrapped = true
+                needsFullRescan = true
+                continue
             }
             if (rec.flags & rootChangedFlag) != 0 {
                 sawRootChanged = true
-            }
-            if (rec.flags & droppedFlags) != 0 {
                 needsFullRescan = true
+                continue
             }
+
+            let std = (rec.path as NSString).standardizingPath
+            if Self.isExcludedPath(std, exclusions: exclusions) {
+                continue
+            }
+            if (rec.flags & globalDroppedFlags) != 0 {
+                needsFullRescan = true
+                continue
+            }
+            if rootsSet.contains(std) { continue }
+            mergedFlagsByPath[std] = (mergedFlagsByPath[std] ?? 0) | rec.flags
         }
 
-        lock.lock()
-        let config = currentConfig
-        let knownPathsSnapshot = pathToIndex
         if needsFullRescan {
+            // Cooldown guard: never cancel an already-running scan or thrash full rescans back-to-back!
+            let allowRescan = !isCurrentlyScanning && (sawWrapped || sawRootChanged || sinceLastFullScan >= 30.0)
+            lock.lock()
             isCheckpointComplete = false
             isReplayingHistory = false
             if sawWrapped {
                 lastEventId = 0
             }
-        }
-        lock.unlock()
+            lock.unlock()
 
-        if needsFullRescan {
+            guard allowRescan else { return }
+
             if sawRootChanged || sawWrapped {
-                DispatchQueue.global(qos: .utility).async { [weak self] in
+                DispatchQueue.global(qos: .background).async { [weak self] in
                     guard let self = self else { return }
                     let started = self.watcher?.start(paths: Self.watchRootsWithApplications(config.roots)) ?? false
                     self.lock.lock()
@@ -738,27 +851,13 @@ public final class FileIndex: @unchecked Sendable {
             return
         }
 
-        let rootsSet = Set(config.roots.map { ($0 as NSString).standardizingPath })
-
-        // Deduplicate by standardized path, OR-ing event flags (skipping HistoryDone sentinel)
-        var mergedFlagsByPath: [String: UInt32] = [:]
-        mergedFlagsByPath.reserveCapacity(records.count)
-        for rec in records {
-            if (rec.flags & historyDoneFlag) != 0 { continue }
-            let std = (rec.path as NSString).standardizingPath
-            mergedFlagsByPath[std] = (mergedFlagsByPath[std] ?? 0) | rec.flags
-        }
-
         var additionsOrUpdates: [FileEntry] = []
         var removals: [String] = []
-        var removedDirPrefixes: [String] = []
+        var candidateSubtreeDirs: [String] = []
 
         let renamedFlag = UInt32(kFSEventStreamEventFlagItemRenamed)
 
         for (path, flags) in mergedFlagsByPath {
-            if rootsSet.contains(path) { continue }
-            if Self.isExcludedPath(path, config: config) { continue }
-
             var st = stat()
             if lstat(path, &st) == 0 {
                 let isDir = (st.st_mode & S_IFMT) == S_IFDIR
@@ -766,7 +865,7 @@ public final class FileIndex: @unchecked Sendable {
                 let parent = (path as NSString).deletingLastPathComponent
                 let name = (path as NSString).lastPathComponent
                 guard !name.isEmpty else { continue }
-                if !config.includeHiddenFiles && name.hasPrefix(".") { continue }
+                if !exclusions.includeHiddenFiles && name.hasPrefix(".") { continue }
 
                 let isRealDir = isDir && !isSymlink
                 let alias = Self.localizedAppAlias(forPath: path, name: name, isDirectory: isRealDir)
@@ -781,54 +880,82 @@ public final class FileIndex: @unchecked Sendable {
                 )
                 additionsOrUpdates.append(entry)
 
-                let isBrandNewDir = isDir && !isSymlink && !Self.isSkippedBundle(name) && (knownPathsSnapshot[path] == nil)
-                let needsSubtree = isBrandNewDir && ((flags & (renamedFlag | mustScanFlag)) != 0)
-                if needsSubtree {
-                    var subCount = 0
-                    Self.scanDirectoryBFS(
-                        root: path,
-                        config: config,
-                        isCancelled: { subCount >= 4000 }
-                    ) { batch in
-                        additionsOrUpdates.append(contentsOf: batch)
-                        subCount += batch.count
-                    }
+                if isRealDir && !Self.isSkippedBundle(name) && ((flags & (renamedFlag | mustScanFlag)) != 0) {
+                    candidateSubtreeDirs.append(path)
                 }
             } else {
                 removals.append(path)
-                removedDirPrefixes.append(path + "/")
             }
         }
 
-        // Apply index mutations AND advance lastEventId atomically together so checkpoint never overtakes unprocessed events!
+        // Targeted subtree scan ONLY for brand-new/coalesced non-excluded directories (never full-disk rebuild!)
+        if !candidateSubtreeDirs.isEmpty {
+            var dirsToScan: [String] = []
+            lock.lock()
+            for dir in candidateSubtreeDirs {
+                if pathToIndex[dir] == nil || ((mergedFlagsByPath[dir] ?? 0) & mustScanFlag) != 0 {
+                    dirsToScan.append(dir)
+                    if dirsToScan.count >= 4 { break }
+                }
+            }
+            lock.unlock()
+
+            var subCount = 0
+            for dir in dirsToScan where subCount < 2500 {
+                Self.scanDirectoryBFS(
+                    root: dir,
+                    exclusions: exclusions,
+                    isCancelled: { subCount >= 2500 }
+                ) { batch in
+                    additionsOrUpdates.append(contentsOf: batch)
+                    subCount += batch.count
+                }
+            }
+        }
+
+        // Apply index mutations in O(1) per file AND advance lastEventId atomically together!
         var hadMutations = false
         lock.lock()
-        let removalSet = Set(removals)
-        if !removalSet.isEmpty {
+        if !removals.isEmpty {
             hadMutations = true
-            for r in removalSet {
+            var removedDirPrefixes: [String] = []
+            for r in removals {
                 let prefix = r + "/"
                 liveAdditionsDuringScan.removeValue(forKey: r)
-                // Also prune all descendant live additions under a deleted directory so they never leak back!
-                let staleDescendantKeys = liveAdditionsDuringScan.keys.filter { $0.hasPrefix(prefix) }
-                for k in staleDescendantKeys {
-                    liveAdditionsDuringScan.removeValue(forKey: k)
+                if !liveAdditionsDuringScan.isEmpty {
+                    let staleDescendantKeys = liveAdditionsDuringScan.keys.filter { $0.hasPrefix(prefix) }
+                    for k in staleDescendantKeys {
+                        liveAdditionsDuringScan.removeValue(forKey: k)
+                    }
                 }
                 if scanWorkersActive {
                     deletedTombstones.insert(r)
                     deletedDirPrefixesDuringScan.insert(prefix)
                 }
-            }
-            entries.removeAll { item in
-                if removalSet.contains(item.path) { return true }
-                for prefix in removedDirPrefixes where item.path.hasPrefix(prefix) {
-                    return true
+                if let idx = pathToIndex[r], idx < entries.count {
+                    let wasDir = entries[idx].isDirectory
+                    if wasDir {
+                        removedDirPrefixes.append(prefix)
+                    }
+                    removeEntryBySwapLocked(at: idx, path: r)
                 }
-                return false
             }
-            pathToIndex.removeAll(keepingCapacity: true)
-            for (idx, item) in entries.enumerated() {
-                pathToIndex[item.path] = idx
+
+            // Only scan `entries` linearly when an actual directory was deleted (rare), never for single-file deletions!
+            if !removedDirPrefixes.isEmpty {
+                let beforeCount = entries.count
+                entries.removeAll { item in
+                    for prefix in removedDirPrefixes where item.path.hasPrefix(prefix) {
+                        return true
+                    }
+                    return false
+                }
+                if entries.count != beforeCount {
+                    pathToIndex.removeAll(keepingCapacity: true)
+                    for (idx, item) in entries.enumerated() {
+                        pathToIndex[item.path] = idx
+                    }
+                }
             }
         }
 
@@ -864,9 +991,9 @@ public final class FileIndex: @unchecked Sendable {
 
         if hadMutations {
             notifyStats()
-            scheduleSaveCacheToDisk()
-        } else if sawHistoryDone || maxSeenId > 0 {
-            scheduleSaveCacheToDisk()
+            scheduleSaveCacheToDisk(delay: 30.0)
+        } else if sawHistoryDone {
+            scheduleSaveCacheToDisk(delay: 10.0)
         }
     }
 
@@ -883,12 +1010,27 @@ public final class FileIndex: @unchecked Sendable {
 
     private static func localizedAppAlias(forPath path: String, name: String, isDirectory: Bool) -> String? {
         guard isDirectory && name.lowercased().hasSuffix(".app") else { return nil }
+        // Only query LaunchServices displayName for top-level installed apps (never nested Electron/Xcode helper .apps!)
+        let parent = (path as NSString).deletingLastPathComponent
+        guard topLevelAppDirs.contains(parent) else { return nil }
+
+        appAliasCacheLock.lock()
+        if let cached = appAliasCache[path] {
+            appAliasCacheLock.unlock()
+            return cached
+        }
+        appAliasCacheLock.unlock()
+
         let localized = FileManager.default.displayName(atPath: path)
         let stem = (name as NSString).deletingPathExtension
-        if localized.lowercased() != stem.lowercased() && localized.lowercased() != name.lowercased() {
-            return localized
-        }
-        return nil
+        let result: String? = (localized.lowercased() != stem.lowercased() && localized.lowercased() != name.lowercased())
+            ? localized
+            : nil
+
+        appAliasCacheLock.lock()
+        appAliasCache[path] = result
+        appAliasCacheLock.unlock()
+        return result
     }
 
     /// Quickly discovers top-level `.app` bundles (depth <= 2) across standard macOS Application folders
@@ -964,7 +1106,11 @@ public final class FileIndex: @unchecked Sendable {
         let tccDirs: [String]
     }
 
-    private static func discoverTopLevel(config: IndexConfig, isCancelled: () -> Bool) -> TopLevelDiscovery {
+    private static func discoverTopLevel(
+        config: IndexConfig,
+        exclusions: CompiledExclusions,
+        isCancelled: () -> Bool
+    ) -> TopLevelDiscovery {
         var rootEntries: [FileEntry] = []
         var fastDirs: [String] = []
         var tccDirs: [String] = []
@@ -978,11 +1124,11 @@ public final class FileIndex: @unchecked Sendable {
                 if isCancelled() { return TopLevelDiscovery(rootEntries: [], fastDirs: [], tccDirs: []) }
                 guard let name = decodeDirentName(direntPtr) else { continue }
                 if name == "." || name == ".." { continue }
-                if config.excludedNames.contains(name) { continue }
-                if !config.includeHiddenFiles && name.hasPrefix(".") { continue }
+                if exclusions.excludedNames.contains(name) { continue }
+                if !exclusions.includeHiddenFiles && name.hasPrefix(".") { continue }
 
                 let childPath = root == "/" ? "/\(name)" : "\(root)/\(name)"
-                if isExcludedSubpath(childPath, config: config) { continue }
+                if exclusions.isExcludedSubpath(childPath) { continue }
 
                 let (isDir, isSymlink) = classifyDirent(direntPtr, path: childPath)
 
@@ -1008,7 +1154,7 @@ public final class FileIndex: @unchecked Sendable {
         return TopLevelDiscovery(rootEntries: rootEntries, fastDirs: fastDirs, tccDirs: tccDirs)
     }
 
-    private static func listSingleDirectory(dirPath: String, config: IndexConfig) -> ([FileEntry], [String]) {
+    private static func listSingleDirectory(dirPath: String, exclusions: CompiledExclusions) -> ([FileEntry], [String]) {
         var items: [FileEntry] = []
         var subDirs: [String] = []
         guard let dir = opendir(dirPath) else { return ([], []) }
@@ -1017,11 +1163,11 @@ public final class FileIndex: @unchecked Sendable {
         while let direntPtr = readdir(dir) {
             guard let name = decodeDirentName(direntPtr) else { continue }
             if name == "." || name == ".." { continue }
-            if config.excludedNames.contains(name) { continue }
-            if !config.includeHiddenFiles && name.hasPrefix(".") { continue }
+            if exclusions.excludedNames.contains(name) { continue }
+            if !exclusions.includeHiddenFiles && name.hasPrefix(".") { continue }
 
             let childPath = dirPath == "/" ? "/\(name)" : "\(dirPath)/\(name)"
-            if isExcludedSubpath(childPath, config: config) { continue }
+            if exclusions.isExcludedSubpath(childPath) { continue }
 
             let (isDir, isSymlink) = classifyDirent(direntPtr, path: childPath)
             items.append(FileEntry(
@@ -1039,10 +1185,10 @@ public final class FileIndex: @unchecked Sendable {
         return (items, subDirs)
     }
 
-    /// Breadth-first scan using `dirent.d_type` directly (zero `lstat` syscalls -> ~15x faster on APFS!).
+    /// Breadth-first scan using `dirent.d_type` directly (zero `lstat` syscalls & zero per-file exclusion allocations).
     private static func scanDirectoryBFS(
         root: String,
-        config: IndexConfig,
+        exclusions: CompiledExclusions,
         isCancelled: () -> Bool,
         onBatch: ([FileEntry]) -> Void
     ) {
@@ -1069,11 +1215,11 @@ public final class FileIndex: @unchecked Sendable {
             while let direntPtr = readdir(dir) {
                 guard let name = decodeDirentName(direntPtr) else { continue }
                 if name == "." || name == ".." { continue }
-                if config.excludedNames.contains(name) { continue }
-                if !config.includeHiddenFiles && name.hasPrefix(".") { continue }
+                if exclusions.excludedNames.contains(name) { continue }
+                if !exclusions.includeHiddenFiles && name.hasPrefix(".") { continue }
 
                 let childPath = currentDir == "/" ? "/\(name)" : "\(currentDir)/\(name)"
-                if isExcludedSubpath(childPath, config: config) { continue }
+                if exclusions.isExcludedSubpath(childPath) { continue }
 
                 let (isDir, isSymlink) = classifyDirent(direntPtr, path: childPath)
 
@@ -1146,22 +1292,16 @@ public final class FileIndex: @unchecked Sendable {
         }
     }
 
-    private static func isExcludedPath(_ path: String, config: IndexConfig) -> Bool {
-        let components = path.split(separator: "/").map(String.init)
-        for (idx, comp) in components.enumerated() {
-            if config.excludedNames.contains(comp) { return true }
-            if !config.includeHiddenFiles && comp.hasPrefix(".") { return true }
+    private static func isExcludedPath(_ path: String, exclusions: CompiledExclusions) -> Bool {
+        if exclusions.isExcludedSubpath(path) { return true }
+        let components = path.split(separator: "/")
+        let lastIdx = components.count - 1
+        for (idx, sub) in components.enumerated() {
+            let comp = String(sub)
+            if exclusions.excludedNames.contains(comp) { return true }
+            if !exclusions.includeHiddenFiles && sub.first == "." { return true }
             // Skip files nested inside bundles (.app, .framework, .xcodeproj, etc.), matching full BFS scan
-            if idx < components.count - 1 && isSkippedBundle(comp) { return true }
-        }
-        return isExcludedSubpath(path, config: config)
-    }
-
-    private static func isExcludedSubpath(_ path: String, config: IndexConfig) -> Bool {
-        for sub in config.excludedSubpaths where !sub.isEmpty {
-            if path.hasSuffix("/" + sub) || path.contains("/" + sub + "/") {
-                return true
-            }
+            if idx < lastIdx && isSkippedBundle(comp) { return true }
         }
         return false
     }
@@ -1183,7 +1323,7 @@ public final class FileIndex: @unchecked Sendable {
         cacheDirectoryURL.appendingPathComponent("index_v2.bin")
     }
 
-    private func scheduleSaveCacheToDisk() {
+    private func scheduleSaveCacheToDisk(delay: TimeInterval = 30.0) {
         persistenceQueue.async { [weak self] in
             guard let self = self else { return }
             self.pendingPersistWorkItem?.cancel()
@@ -1191,12 +1331,12 @@ public final class FileIndex: @unchecked Sendable {
                 self?.saveCacheToDisk()
             }
             self.pendingPersistWorkItem = work
-            self.persistenceQueue.asyncAfter(deadline: .now() + 1.0, execute: work)
+            self.persistenceQueue.asyncAfter(deadline: .now() + delay, execute: work)
         }
     }
 
     /// Writes the checkpoint metadata AND binary entries inside ONE single atomic file (`index_v2.bin`, magic `"QFI2"`)
-    /// so entries and FSEvents checkpoint can NEVER drift or partially commit across crashes or exits.
+    /// using a single pre-sized byte buffer (zero per-entry `Data` allocations).
     private func saveCacheToDisk() {
         lock.lock()
         let snapshot = entries
@@ -1219,34 +1359,39 @@ public final class FileIndex: @unchecked Sendable {
             metaData = (try? JSONEncoder().encode(meta)) ?? Data()
         }
 
-        var data = Data()
-        data.reserveCapacity(12 + metaData.count + snapshot.count * 96)
+        var bytes: [UInt8] = []
+        bytes.reserveCapacity(12 + metaData.count + snapshot.count * 88)
 
-        var magic: UInt32 = 0x5146_4932 // "QFI2"
-        var metaLen = UInt32(metaData.count)
-        var count = UInt32(snapshot.count)
-        data.append(Data(bytes: &magic, count: 4))
-        data.append(Data(bytes: &metaLen, count: 4))
-        if !metaData.isEmpty {
-            data.append(metaData)
+        @inline(__always)
+        func appendLE<T>(_ value: T) {
+            var v = value
+            withUnsafeBytes(of: &v) { raw in
+                bytes.append(contentsOf: raw)
+            }
         }
-        data.append(Data(bytes: &count, count: 4))
+
+        appendLE(UInt32(0x5146_4932)) // "QFI2"
+        appendLE(UInt32(metaData.count))
+        if !metaData.isEmpty {
+            bytes.append(contentsOf: metaData)
+        }
+        appendLE(UInt32(snapshot.count))
 
         for entry in snapshot {
-            let pathBytes = Array(entry.path.utf8)
-            var pathLen = UInt16(min(pathBytes.count, Int(UInt16.max)))
-            var flags: UInt8 = entry.isDirectory ? 1 : 0
-            var size = entry.size
-            var mtime = entry.modifiedAt
-
-            data.append(Data(bytes: &pathLen, count: 2))
-            data.append(Data(bytes: &flags, count: 1))
-            data.append(Data(bytes: &size, count: 8))
-            data.append(Data(bytes: &mtime, count: 8))
-            data.append(contentsOf: pathBytes.prefix(Int(pathLen)))
+            let utf8 = entry.path.utf8
+            let len = min(utf8.count, Int(UInt16.max))
+            appendLE(UInt16(len))
+            bytes.append(entry.isDirectory ? 1 : 0)
+            appendLE(entry.size)
+            appendLE(entry.modifiedAt)
+            if len == utf8.count {
+                bytes.append(contentsOf: utf8)
+            } else {
+                bytes.append(contentsOf: utf8.prefix(len))
+            }
         }
 
-        try? data.write(to: cacheFileURL, options: .atomic)
+        try? Data(bytes).write(to: cacheFileURL, options: .atomic)
     }
 
     private func loadAtomicCacheFromDisk() -> (loaded: Bool, count: Int, meta: IndexCheckpointMeta?) {
