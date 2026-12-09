@@ -325,4 +325,15 @@ final class ImageViewerTests: XCTestCase {
         // All 6 full layout passes over 5,000 items should finish well under 250ms even in Debug builds
         XCTAssertLessThan(elapsedMs, 250.0, "6 layout switches for 5000 items took \(elapsedMs) ms")
     }
+
+    func testDockVisibilityModesControlDockAndCmdTabPolicy() {
+        XCTAssertTrue(DockVisibilityMode.whenWindowOpen.shouldShowInDockAndSwitcher(windowVisible: true))
+        XCTAssertFalse(DockVisibilityMode.whenWindowOpen.shouldShowInDockAndSwitcher(windowVisible: false))
+
+        XCTAssertTrue(DockVisibilityMode.always.shouldShowInDockAndSwitcher(windowVisible: true))
+        XCTAssertTrue(DockVisibilityMode.always.shouldShowInDockAndSwitcher(windowVisible: false))
+
+        XCTAssertFalse(DockVisibilityMode.menuBarOnly.shouldShowInDockAndSwitcher(windowVisible: true))
+        XCTAssertFalse(DockVisibilityMode.menuBarOnly.shouldShowInDockAndSwitcher(windowVisible: false))
+    }
 }

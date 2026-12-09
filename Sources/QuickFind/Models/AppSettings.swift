@@ -260,6 +260,30 @@ public struct HotkeyPreset: Identifiable, Hashable, Codable {
     ]
 }
 
+public enum DockVisibilityMode: String, CaseIterable, Identifiable, Codable, Sendable {
+    case whenWindowOpen = "whenWindowOpen"
+    case always = "always"
+    case menuBarOnly = "menuBarOnly"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .whenWindowOpen: return "打开窗口时显示（推荐）"
+        case .always: return "始终常驻程序坞"
+        case .menuBarOnly: return "仅顶部状态栏隐藏"
+        }
+    }
+
+    public func shouldShowInDockAndSwitcher(windowVisible: Bool) -> Bool {
+        switch self {
+        case .whenWindowOpen: return windowVisible
+        case .always: return true
+        case .menuBarOnly: return false
+        }
+    }
+}
+
 @MainActor
 public final class AppSettings: ObservableObject {
     public static let shared = AppSettings()
@@ -287,6 +311,7 @@ public final class AppSettings: ObservableObject {
         static let enableSystemDict = "qf.tr.enableSystemDict"
         static let defaultsVersion = "qf.defaultsVersion"
         static let appLanguage = "qf.ui.appLanguage"
+        static let dockVisibilityMode = "qf.ui.dockVisibilityMode"
         static let sidebarCollapsed = "qf.ui.sidebarCollapsed"
         static let regionCaptureHotkeyPresetId = "qf.cap.regionHotkeyPresetId"
         static let fullCaptureHotkeyPresetId = "qf.cap.fullHotkeyPresetId"
@@ -583,6 +608,13 @@ public final class AppSettings: ObservableObject {
         didSet { defaults.set(viewerGalleryLayoutStyle, forKey: Keys.viewerGalleryLayoutStyle) }
     }
 
+    @Published public var dockVisibilityMode: DockVisibilityMode {
+        didSet {
+            defaults.set(dockVisibilityMode.rawValue, forKey: Keys.dockVisibilityMode)
+            onDockVisibilityModeChanged?(dockVisibilityMode)
+        }
+    }
+
     @Published public var hotkeyRegistrationOK: Bool = true
 
     public var onHotkeyChanged: ((HotkeyPreset) -> Void)?
@@ -591,6 +623,7 @@ public final class AppSettings: ObservableObject {
     public var onFullCaptureHotkeyChanged: ((HotkeyPreset) -> Void)?
     public var onScreenRecordHotkeyChanged: ((HotkeyPreset) -> Void)?
     public var onAutoReindexIntervalChanged: ((Int) -> Void)?
+    public var onDockVisibilityModeChanged: ((DockVisibilityMode) -> Void)?
 
     public var currentHotkey: HotkeyPreset {
         HotkeyPreset.allPresets.first { $0.id == hotkeyPresetId } ?? .doubleLeftCommand
@@ -675,6 +708,7 @@ public final class AppSettings: ObservableObject {
 
         let defaultCaptureDir = (home as NSString).appendingPathComponent("Pictures/QuickFind")
         self.appLanguage = AppLanguage(rawValue: defaults.string(forKey: Keys.appLanguage) ?? "") ?? .system
+        self.dockVisibilityMode = DockVisibilityMode(rawValue: defaults.string(forKey: Keys.dockVisibilityMode) ?? "") ?? .whenWindowOpen
         self.sidebarCollapsed = defaults.object(forKey: Keys.sidebarCollapsed) as? Bool ?? false
         self.regionCaptureHotkeyPresetId = defaults.string(forKey: Keys.regionCaptureHotkeyPresetId) ?? HotkeyPreset.optionA.id
         self.fullCaptureHotkeyPresetId = defaults.string(forKey: Keys.fullCaptureHotkeyPresetId) ?? HotkeyPreset.optionShiftA.id
