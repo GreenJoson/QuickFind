@@ -9,13 +9,24 @@ final class QuickLookPreviewItem: NSObject, QLPreviewItem {
     }
 }
 
-/// Unified translucent workspace window using `NSWindow` (instead of `NSPanel`) so macOS Input Method Kit
-/// (Chinese Pinyin / CJK IME) attaches reliably on Search/Translate tabs, while Studio tabs (Capture /
-/// Recorder / Cleaner / Settings) behave like a full resizable macOS workspace with native sheets/panels.
+/// Unified native macOS workspace window using `NSWindow` at standard `.normal` level (peer with Finder, T3 Code, Safari).
+/// - Freely resizable to any dimensions with unbounded `maxSize` (no hidden SwiftUI/NSHostingView size caps)
+/// - Green maximize button & titlebar double-click fill 100% of the active screen's `visibleFrame` edge-to-edge (zero margin gap)
+/// - Preserves maximized state and user-dragged size across all sidebar tab switches (`搜索 / 翻译 / 看图 / 截图 / 录屏 / 清理 / 设置`)
+/// - Supports native macOS Full Screen (`⌃⌘F`), Mission Control, Dock, and `⌘ + Tab` switching
 final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPanelDelegate {
     private var quickLookURL: URL?
     private weak var previousApp: NSRunningApplication?
     private var preZoomFrame: NSRect?
+    private var isApplyingProgrammaticFrame: Bool = false
+    private(set) var hasUserAdjustedFrame: Bool = false
+    private(set) var isWindowMaximized: Bool = false {
+        didSet {
+            if isWindowMaximized != oldValue {
+                onMaximizedStateChanged?(isWindowMaximized)
+            }
+        }
+    }
 
     var shouldAutoDismissOnResignKey: Bool = true
     var preferredSize: CGSize = WorkspaceTab.search.preferredWindowSize
@@ -24,12 +35,13 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
     var onDidBecomeKey: (() -> Void)?
     var onSelectTab: ((WorkspaceTab) -> Void)?
     var onToggleSidebar: (() -> Void)?
+    var onMaximizedStateChanged: ((Bool) -> Void)?
 
     init(contentView: NSView) {
         let initialSize = WorkspaceTab.search.preferredWindowSize
         super.init(
             contentRect: NSRect(origin: .zero, size: initialSize),
-            styleMask: [.titled, .fullSizeContentView, .resizable],
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
             backing: .buffered,
             defer: false
         )
@@ -41,15 +53,45 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
         self.standardWindowButton(.zoomButton)?.isHidden = true
 
         self.minSize = NSSize(width: 780, height: 500)
-        self.level = .popUpMenu
-        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        self.maxSize = NSSize(width: CGFloat.greatestFiniteMagnitude, height: CGFloat.greatestFiniteMagnitude)
+        self.level = .normal
+        self.collectionBehavior = [.fullScreenPrimary, .managed, .participatesInCycle]
         self.backgroundColor = .clear
         self.isOpaque = false
         self.hasShadow = true
-        self.isMovableByWindowBackground = true
+        self.isMovableByWindowBackground = false
         self.isReleasedWhenClosed = false
 
         self.contentView = contentView
+
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWindowDidResizeOrMove),
+            name: NSWindow.didResizeNotification,
+            object: self
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleWindowDidResizeOrMove),
+            name: NSWindow.didMoveNotification,
+            object: self
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleFullScreenTransition),
+            name: NSWindow.didEnterFullScreenNotification,
+            object: self
+        )
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleFullScreenTransition),
+            name: NSWindow.didExitFullScreenNotification,
+            object: self
+        )
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
     }
 
     override var canBecomeKey: Bool { true }
@@ -60,20 +102,55 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
         onDidBecomeKey?()
     }
 
+    @objc private func handleWindowDidResizeOrMove() {
+        if !isApplyingProgrammaticFrame && isVisible {
+            hasUserAdjustedFrame = true
+        }
+        updateMaximizedFlagFromCurrentFrame()
+    }
+
+    @objc private func handleFullScreenTransition() {
+        updateMaximizedFlagFromCurrentFrame()
+    }
+
+    private func setFrameProgrammatically(_ newFrame: NSRect, display: Bool, animate: Bool = false) {
+        isApplyingProgrammaticFrame = true
+        defer { isApplyingProgrammaticFrame = false }
+        setFrame(newFrame, display: display, animate: animate)
+    }
+
+    private func updateMaximizedFlagFromCurrentFrame() {
+        if styleMask.contains(.fullScreen) {
+            isWindowMaximized = true
+            return
+        }
+        guard let vf = (self.screen ?? NSScreen.main)?.visibleFrame else { return }
+        let fillsVisible = abs(frame.width - vf.width) <= 4 && abs(frame.height - vf.height) <= 4
+        isWindowMaximized = fillsVisible
+    }
+
     func applyWindowStyle(for tab: WorkspaceTab, animateResize: Bool = true) {
         shouldAutoDismissOnResignKey = tab.autoDismissesOnResignKey
         preferredSize = tab.preferredWindowSize
 
-        // Quick Spotlight tabs float above fullscreen apps and allow background dragging;
-        // Studio/Viewer tabs use normal level & managed cycle behavior so Dock, ⌘+Tab, and Mission Control treat them as first-class windows!
-        self.level = tab.autoDismissesOnResignKey ? .popUpMenu : .normal
-        self.collectionBehavior = tab.autoDismissesOnResignKey
-            ? [.canJoinAllSpaces, .fullScreenAuxiliary]
-            : [.managed, .participatesInCycle, .fullScreenAuxiliary]
-        self.isMovableByWindowBackground = tab.autoDismissesOnResignKey
+        // Always stay at standard .normal peer level (same level as Finder, T3 Code, Safari)
+        self.level = .normal
+        self.collectionBehavior = [.fullScreenPrimary, .managed, .participatesInCycle]
+        self.isMovableByWindowBackground = false
 
         guard isVisible else { return }
-        resizeKeepingCentered(to: tab.preferredWindowSize, animate: animateResize)
+
+        // NEVER shrink or move the window if the user maximized it, entered native fullscreen, or manually resized/moved it!
+        if isWindowMaximized || styleMask.contains(.fullScreen) || hasUserAdjustedFrame {
+            return
+        }
+
+        // Before any user resize, only expand gently if the newly selected tab prefers more space — never shrink.
+        let targetW = max(frame.width, tab.preferredWindowSize.width)
+        let targetH = max(frame.height, tab.preferredWindowSize.height)
+        if targetW > frame.width + 2 || targetH > frame.height + 2 {
+            resizeKeepingCentered(to: CGSize(width: targetW, height: targetH), animate: animateResize)
+        }
     }
 
     /// Brings an already-visible window straight back to front without altering its position, size, or zoom
@@ -91,11 +168,9 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
         if let tab = tab {
             shouldAutoDismissOnResignKey = tab.autoDismissesOnResignKey
             preferredSize = tab.preferredWindowSize
-            self.level = tab.autoDismissesOnResignKey ? .popUpMenu : .normal
-            self.collectionBehavior = tab.autoDismissesOnResignKey
-                ? [.canJoinAllSpaces, .fullScreenAuxiliary]
-                : [.managed, .participatesInCycle, .fullScreenAuxiliary]
-            self.isMovableByWindowBackground = tab.autoDismissesOnResignKey
+            self.level = .normal
+            self.collectionBehavior = [.fullScreenPrimary, .managed, .participatesInCycle]
+            self.isMovableByWindowBackground = false
         }
 
         if let front = NSWorkspace.shared.frontmostApplication,
@@ -107,69 +182,100 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
         let screen = NSScreen.screens.first(where: { NSMouseInRect(mouseLocation, $0.frame, false) }) ?? NSScreen.main
 
         if let visibleFrame = screen?.visibleFrame {
-            let w = min(preferredSize.width, visibleFrame.width - 32)
-            let h = min(preferredSize.height, visibleFrame.height - 40)
-            let originX = visibleFrame.midX - w / 2
-            let originY: CGFloat
-            if shouldAutoDismissOnResignKey {
-                originY = max(visibleFrame.minY + 20, visibleFrame.maxY - h - visibleFrame.height * 0.11)
+            if styleMask.contains(.fullScreen) {
+                // Keep native fullscreen intact
+            } else if isWindowMaximized {
+                setFrameProgrammatically(visibleFrame, display: true, animate: false)
+            } else if hasUserAdjustedFrame {
+                // Preserve user's custom width, height & position (only clamp into screen if display changed)
+                let w = min(max(minSize.width, frame.width), visibleFrame.width)
+                let h = min(max(minSize.height, frame.height), visibleFrame.height)
+                var x = frame.origin.x
+                var y = frame.origin.y
+                if x < visibleFrame.minX || x + w > visibleFrame.maxX || y < visibleFrame.minY || y + h > visibleFrame.maxY {
+                    x = max(visibleFrame.minX, min(visibleFrame.maxX - w, x))
+                    y = max(visibleFrame.minY, min(visibleFrame.maxY - h, y))
+                }
+                setFrameProgrammatically(NSRect(x: x, y: y, width: w, height: h), display: true, animate: false)
             } else {
-                originY = visibleFrame.midY - h / 2
+                let w = min(preferredSize.width, visibleFrame.width)
+                let h = min(preferredSize.height, visibleFrame.height)
+                let originX = visibleFrame.midX - w / 2
+                let originY = visibleFrame.midY - h / 2
+                setFrameProgrammatically(NSRect(x: originX, y: originY, width: w, height: h), display: true, animate: false)
             }
-            setFrame(NSRect(x: originX, y: originY, width: w, height: h), display: true)
         }
 
+        updateMaximizedFlagFromCurrentFrame()
         NSApp.activate(ignoringOtherApps: true)
+        if isMiniaturized {
+            deminiaturize(nil)
+        }
         makeKeyAndOrderFront(nil)
         makeMain()
-        if shouldAutoDismissOnResignKey {
-            orderFrontRegardless()
-        }
     }
 
     private func resizeKeepingCentered(to targetSize: CGSize, animate: Bool) {
         let screen = self.screen ?? NSScreen.main
         let vf = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1440, height: 900)
-        let w = min(targetSize.width, vf.width - 32)
-        let h = min(targetSize.height, vf.height - 40)
+        let w = min(targetSize.width, vf.width)
+        let h = min(targetSize.height, vf.height)
 
         var newX = frame.midX - w / 2
         var newY = frame.maxY - h
-        newX = max(vf.minX + 16, min(vf.maxX - w - 16, newX))
-        newY = max(vf.minY + 16, min(vf.maxY - h - 16, newY))
+        newX = max(vf.minX, min(vf.maxX - w, newX))
+        newY = max(vf.minY, min(vf.maxY - h, newY))
 
         let newFrame = NSRect(x: newX, y: newY, width: w, height: h)
         if abs(newFrame.width - frame.width) > 2 || abs(newFrame.height - frame.height) > 2 {
             preZoomFrame = nil
-            setFrame(newFrame, display: true, animate: animate)
+            setFrameProgrammatically(newFrame, display: true, animate: animate)
+            updateMaximizedFlagFromCurrentFrame()
         }
     }
 
-    /// Green traffic light: toggles between full visible screen workspace and previous window size.
+    /// Green traffic light & titlebar double-click: fills 100% of the visible screen edge-to-edge (zero margin gap)
+    /// or restores the previous window frame cleanly.
     func toggleZoomWorkspace() {
+        if styleMask.contains(.fullScreen) {
+            toggleFullScreen(nil)
+            return
+        }
+
         let targetScreen = self.screen ?? NSScreen.main
         guard let vf = targetScreen?.visibleFrame else { return }
-        let fullFrame = vf.insetBy(dx: 12, dy: 12)
 
-        if let restore = preZoomFrame {
-            preZoomFrame = nil
-            setFrame(restore, display: true, animate: true)
-        } else {
-            let alreadyMax = abs(frame.width - fullFrame.width) < 24 && abs(frame.height - fullFrame.height) < 24
-            if alreadyMax {
-                resizeKeepingCentered(to: preferredSize, animate: true)
+        let alreadyMax = isWindowMaximized || (abs(frame.width - vf.width) <= 4 && abs(frame.height - vf.height) <= 4)
+        if alreadyMax {
+            isWindowMaximized = false
+            if let restore = preZoomFrame {
+                preZoomFrame = nil
+                setFrameProgrammatically(restore, display: true, animate: true)
             } else {
-                preZoomFrame = frame
-                setFrame(fullFrame, display: true, animate: true)
+                let w = min(preferredSize.width, vf.width)
+                let h = min(preferredSize.height, vf.height)
+                let centered = NSRect(x: vf.midX - w / 2, y: vf.midY - h / 2, width: w, height: h)
+                setFrameProgrammatically(centered, display: true, animate: true)
             }
+            updateMaximizedFlagFromCurrentFrame()
+        } else {
+            preZoomFrame = frame
+            hasUserAdjustedFrame = true
+            setFrameProgrammatically(vf, display: true, animate: true)
+            isWindowMaximized = true
         }
     }
 
-    /// Yellow traffic light: if currently maximized, shrinks back to normal size; otherwise minimizes cleanly to the top status bar.
+    /// Yellow traffic light: if maximized, restores prior size; otherwise minimizes/hides cleanly.
     func minimizeOrShrink() {
-        if let restore = preZoomFrame {
+        if styleMask.contains(.fullScreen) {
+            toggleFullScreen(nil)
+            return
+        }
+        if isWindowMaximized, let restore = preZoomFrame {
             preZoomFrame = nil
-            setFrame(restore, display: true, animate: true)
+            isWindowMaximized = false
+            setFrameProgrammatically(restore, display: true, animate: true)
         } else {
             dismissPanel(restorePreviousApp: true)
         }
@@ -189,12 +295,17 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
 
     override func resignKey() {
         super.resignKey()
-        guard shouldAutoDismissOnResignKey else { return }
+        // Never auto-hide if the user maximized the window or entered fullscreen (treat as a full app window like T3 Code!)
+        guard shouldAutoDismissOnResignKey && !isWindowMaximized && !styleMask.contains(.fullScreen) else { return }
         if let ql = QLPreviewPanel.shared(), ql.isVisible {
             return
         }
         DispatchQueue.main.async { [weak self] in
-            guard let self = self, self.isVisible, self.shouldAutoDismissOnResignKey else { return }
+            guard let self = self,
+                  self.isVisible,
+                  self.shouldAutoDismissOnResignKey,
+                  !self.isWindowMaximized,
+                  !self.styleMask.contains(.fullScreen) else { return }
             if !self.isKeyWindow && !NSApp.isActive {
                 self.dismissPanel(restorePreviousApp: false)
             }
@@ -204,6 +315,12 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let chars = event.charactersIgnoringModifiers?.lowercased()
+
+        // ⌃ + ⌘ + F toggles native macOS Full Screen (same shortcut as Finder / T3 Code / Safari)
+        if flags == [.control, .command] && chars == "f" {
+            toggleFullScreen(nil)
+            return true
+        }
 
         // ⌘ + W closes window by hiding it to the top menu bar (keeps app running in status bar)
         if flags == .command && chars == "w" {
@@ -240,7 +357,6 @@ final class FloatingSearchPanel: NSWindow, QLPreviewPanelDataSource, QLPreviewPa
     }
 
     override func performClose(_ sender: Any?) {
-        // Intercept standard macOS window close so clicking close / ⌘W always minimizes to menu bar instead of terminating
         dismissPanel(restorePreviousApp: true)
     }
 

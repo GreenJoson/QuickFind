@@ -240,10 +240,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settings: settings
         )
         let hostingView = NSHostingView(rootView: rootView)
+        // Prevent macOS 14+ NSHostingView from clamping NSWindow maxSize to SwiftUI intrinsic sizes
+        hostingView.sizingOptions = []
         let initialSize = WorkspaceTab.search.preferredWindowSize
         hostingView.frame = NSRect(origin: .zero, size: initialSize)
 
         let panel = FloatingSearchPanel(contentView: hostingView)
+        panel.onMaximizedStateChanged = { [weak self] maximized in
+            self?.workspaceState.isWindowMaximized = maximized
+        }
         panel.onDidBecomeKey = { [weak self] in
             guard let self = self else { return }
             if self.workspaceState.activeTab == .search || self.workspaceState.activeTab == .translate {

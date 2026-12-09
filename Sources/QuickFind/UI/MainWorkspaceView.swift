@@ -18,6 +18,7 @@ public final class WorkspaceState: ObservableObject {
     }
 
     @Published public var focusToken: Int = 0
+    @Published public var isWindowMaximized: Bool = false
     public var onTabChanged: ((WorkspaceTab) -> Void)?
     public var onRequestHideWindow: (() -> Void)?
     public var onRequestMinimizeWindow: (() -> Void)?
@@ -50,6 +51,7 @@ struct MainWorkspaceView: View {
     @State private var hoverTrafficLights: Bool = false
 
     var body: some View {
+        let cornerRadius: CGFloat = workspace.isWindowMaximized ? 0 : 12
         VStack(spacing: 0) {
             unifiedTitlebar
             Divider().opacity(0.65)
@@ -62,10 +64,10 @@ struct MainWorkspaceView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(VisualEffectBackground(material: .popover, blendingMode: .behindWindow))
-        .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
+        .clipShape(RoundedRectangle(cornerRadius: cornerRadius, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 14, style: .continuous)
-                .stroke(Color.primary.opacity(0.14), lineWidth: 1)
+            RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
+                .stroke(Color.primary.opacity(workspace.isWindowMaximized ? 0 : 0.14), lineWidth: 1)
         )
     }
 
@@ -97,7 +99,7 @@ struct MainWorkspaceView: View {
                     trafficLightDot(
                         color: Color(red: 0.16, green: 0.79, blue: 0.26),
                         symbol: "plus",
-                        tooltip: "放大铺满屏幕 / 还原默认尺寸"
+                        tooltip: "最大化铺满屏幕 / 还原窗口（双击标题栏也可切换，⌃⌘F 原生全屏）"
                     ) {
                         workspace.onRequestZoomWindow?()
                     }

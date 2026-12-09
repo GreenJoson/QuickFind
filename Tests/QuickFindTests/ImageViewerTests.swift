@@ -336,4 +336,35 @@ final class ImageViewerTests: XCTestCase {
         XCTAssertFalse(DockVisibilityMode.menuBarOnly.shouldShowInDockAndSwitcher(windowVisible: true))
         XCTAssertFalse(DockVisibilityMode.menuBarOnly.shouldShowInDockAndSwitcher(windowVisible: false))
     }
+
+    @MainActor
+    func testWindowNormalLevelUnboundedResizeAndMaximizePreservedAcrossTabSwitches() {
+        let panel = FloatingSearchPanel(contentView: NSView(frame: NSRect(x: 0, y: 0, width: 960, height: 600)))
+        XCTAssertEqual(panel.level, .normal)
+        XCTAssertTrue(panel.styleMask.contains(.resizable))
+        XCTAssertTrue(panel.collectionBehavior.contains(.fullScreenPrimary))
+        XCTAssertGreaterThan(panel.maxSize.width, 100_000)
+        XCTAssertGreaterThan(panel.maxSize.height, 100_000)
+
+        // Maximize to full visible screen edge-to-edge (zero 12px margin inset)
+        panel.toggleZoomWorkspace()
+        let maximizedFrame = panel.frame
+        XCTAssertTrue(panel.isWindowMaximized)
+        if let vf = (panel.screen ?? NSScreen.main)?.visibleFrame {
+            XCTAssertEqual(maximizedFrame.width, vf.width, accuracy: 2.0)
+            XCTAssertEqual(maximizedFrame.height, vf.height, accuracy: 2.0)
+        }
+
+        // Switching from Search -> Viewer -> Capture -> Search must NOT shrink the maximized window!
+        panel.applyWindowStyle(for: .viewer, animateResize: false)
+        XCTAssertEqual(panel.frame.size.width, maximizedFrame.size.width, accuracy: 2.0)
+        XCTAssertEqual(panel.frame.size.height, maximizedFrame.size.height, accuracy: 2.0)
+        XCTAssertTrue(panel.isWindowMaximized)
+        XCTAssertEqual(panel.level, .normal)
+
+        panel.applyWindowStyle(for: .search, animateResize: false)
+        XCTAssertEqual(panel.frame.size.width, maximizedFrame.size.width, accuracy: 2.0)
+        XCTAssertEqual(panel.frame.size.height, maximizedFrame.size.height, accuracy: 2.0)
+        XCTAssertEqual(panel.level, .normal)
+    }
 }
