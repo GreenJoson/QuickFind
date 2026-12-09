@@ -4,6 +4,13 @@
 
 ---
 
+## [v2.2.9] - 2026-12-09
+
+### 修复 / Fixed
+- **修复原生红黄绿窗口按钮悬浮在主窗口上方的问题**：在 `MainWorkspaceView` 根视图添加 `.ignoresSafeArea()`，使主界面延伸至 `.fullSizeContentView` 顶部，让 macOS 原生红黄绿按钮精准嵌入 38pt 标题栏内并垂直居中对齐。
+
+---
+
 ## [v2.2.8] - 2026-12-09
 
 ### 修复与体验优化 / Fixed & Improved

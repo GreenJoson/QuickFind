@@ -240,8 +240,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             settings: settings
         )
         let hostingView = NSHostingView(rootView: rootView)
-        // Prevent macOS 14+ NSHostingView from clamping NSWindow maxSize to SwiftUI intrinsic sizes
+        // Prevent macOS 14+ NSHostingView from clamping NSWindow maxSize or pushing content down below the transparent toolbar
         hostingView.sizingOptions = []
+        hostingView.safeAreaRegions = []
         let initialSize = WorkspaceTab.search.preferredWindowSize
         hostingView.frame = NSRect(origin: .zero, size: initialSize)
 
