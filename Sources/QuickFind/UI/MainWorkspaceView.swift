@@ -68,6 +68,7 @@ struct MainWorkspaceView: View {
             RoundedRectangle(cornerRadius: cornerRadius, style: .continuous)
                 .stroke(Color.primary.opacity(workspace.isWindowMaximized ? 0 : 0.14), lineWidth: 1)
         )
+        .ignoresSafeArea()
     }
 
     // MARK: - Unified macOS Titlebar (Traffic Lights + Sidebar Toggle + Full Brand & Version)
