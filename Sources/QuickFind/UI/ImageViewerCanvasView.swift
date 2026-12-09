@@ -297,16 +297,37 @@ final class ImageViewerCanvasNSView: NSView {
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         let chars = event.charactersIgnoringModifiers?.lowercased()
 
-        if flags == .command {
+        if flags == .command || flags == [.command, .shift] {
             switch chars {
-            case "c":
+            case "c" where flags == .command:
                 actions?.onCopyImage()
                 return true
-            case "v":
+            case "v" where flags == .command:
                 actions?.onPasteImage()
                 return true
+            case "=", "+":
+                guard !isCropMode else { return true }
+                let next = min(8.0, effectiveZoomScale() * 1.25)
+                zoomScale = next
+                onZoomChanged?(next)
+                needsDisplay = true
+                return true
+            case "-", "_":
+                guard !isCropMode else { return true }
+                let next = max(0.10, effectiveZoomScale() / 1.25)
+                zoomScale = next
+                onZoomChanged?(next)
+                needsDisplay = true
+                return true
+            case "0" where flags == .command:
+                guard !isCropMode else { return true }
+                zoomScale = 0
+                resetPan()
+                onZoomChanged?(0)
+                needsDisplay = true
+                return true
             default:
-                if event.keyCode == 51 || event.keyCode == 117 { // ⌘+Backspace / ⌘+Delete
+                if flags == .command && (event.keyCode == 51 || event.keyCode == 117) { // ⌘+Backspace / ⌘+Delete
                     guard !isCropMode, !event.isARepeat else { return true }
                     actions?.onDeleteToTrash()
                     return true

@@ -229,6 +229,17 @@ struct ImageViewerView: View {
                     .disabled(viewModel.rawImage == nil).help("顺时针旋转 90°")
 
                 Button {
+                    let base = viewModel.zoomScale <= 0.001 ? 1.0 : viewModel.zoomScale
+                    viewModel.zoomScale = max(0.10, base / 1.25)
+                } label: {
+                    Image(systemName: "minus.magnifyingglass")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(viewModel.rawImage == nil)
+                .help("缩小图片 (⌘ -)")
+
+                Button {
                     viewModel.zoomScale = (viewModel.zoomScale <= 0.001) ? 1.0 : 0
                 } label: {
                     Text(viewModel.zoomScale <= 0.001 ? "适应" : "\(Int(round(viewModel.zoomScale * 100)))%")
@@ -237,7 +248,18 @@ struct ImageViewerView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .disabled(viewModel.rawImage == nil)
-                .help("切换 适应窗口 / 100% 原始尺寸（⌘ + 滚轮缩放）")
+                .help("切换 适应窗口 / 100% 原始尺寸 (⌘ 0)")
+
+                Button {
+                    let base = viewModel.zoomScale <= 0.001 ? 1.0 : viewModel.zoomScale
+                    viewModel.zoomScale = min(8.0, base * 1.25)
+                } label: {
+                    Image(systemName: "plus.magnifyingglass")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(viewModel.rawImage == nil)
+                .help("放大图片 (⌘ + 或 ⌘ + 滚轮)")
             }
 
             Divider().frame(height: 18)
