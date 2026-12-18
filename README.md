@@ -11,12 +11,13 @@ English | [简体中文](./README.zh-CN.md) · [Changelog](./CHANGELOG.md) · [M
 
 ---
 
-## What's new in v2.2.17
+## What's new in v2.2.18
 
 Highlights since v2.2.9
 
 | Feature | How it works |
 | --- | --- |
+| Faster file search | Search filenames in English or Chinese faster with the existing index. Ranking and highlighting stay the same. |
 | In-place translation | Press `⌥↩` once or enable repeated-space translation and tap Space at least four times. QuickFind replaces Chinese text with English without sending the message. |
 | Browser selection | Select webpage text to read, copy or listen to a translation in a floating panel. |
 | Free engines first | Try free engines and local models before calling providers that require an API key. |

@@ -2,24 +2,24 @@
 
 [简体中文使用说明](./README.zh-CN.md) · [English guide](./README.md) · [MIT](./LICENSE)
 
-## 未发布 / Unreleased
-
-- **文件搜索**　加快英文和常用汉字的文件名搜索，减少候选结果排序时的重复计算。保留原有评分、应用别名、高亮和文件存在性检查，无需重建索引。
-- **File search**　Faster filename searches for ASCII and common Chinese characters, with less work during sorting. Ranking, app aliases, highlighting and live file checks are preserved. No index rebuild is required.
-
 ## 本次更新概览 / Release highlights
 
-从 v2.2.9 升级至 v2.2.17 的主要变化
+从 v2.2.9 升级至 v2.2.18 的主要变化
 
 - **新增**　支持自定义全局快捷键、网页划词浮窗、输入框中译英、优先免费翻译和最近截图管理。
-- **改进**　文件索引增量保存，重建时可继续搜索。区域截图先定格再框选。翻译设置的帮助文字移到对应选项下方。
+- **改进**　加快文件名搜索和结果排序。文件索引增量保存，重建时可继续搜索。区域截图先定格再框选。翻译设置的帮助文字移到对应选项下方。
 - **修复**　解决部分编辑器按一次快捷键只选中原文、空格触发漏判及临时目录旧路径残留等问题。
 - **升级提示**　原有连按空格开关状态会保留。触发次数由 3 次改为至少 4 次，快速多按只翻译一次。首次使用时可在「偏好设置 → 翻译」开启。
 - **已知限制**　文件变更通知受 macOS 调度影响，系统繁忙时新文件可能延迟数秒出现在结果中。
 
-This update adds custom hotkeys, browser selection translation, in-place Chinese-to-English replacement, free-engine priority and screenshot history controls. Index updates now use incremental saves. The repeated-space setting is preserved on upgrade and requires four or more taps.
+This update adds custom hotkeys, browser selection translation, in-place Chinese-to-English replacement, free-engine priority and screenshot history controls. Filename searches and sorting are faster. Index updates use incremental saves. The repeated-space setting is preserved on upgrade and requires four or more taps.
 
 ---
+
+## [v2.2.18] - 2026-12-18
+
+- **文件搜索**　加快英文和常用汉字的文件名搜索，减少候选结果排序时的重复计算。保留原有评分、应用别名、高亮和文件存在性检查，无需重建索引。
+- **File search**　Faster filename searches for ASCII and common Chinese characters, with less work during sorting. Ranking, app aliases, highlighting and live file checks are preserved. No index rebuild is required.
 
 ## [v2.2.17] - 2026-12-18
 

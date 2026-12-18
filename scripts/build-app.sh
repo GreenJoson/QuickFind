@@ -136,9 +136,9 @@ cat > "$APP_BUNDLE/Contents/Info.plist" <<PLIST
     <key>CFBundlePackageType</key>
     <string>APPL</string>
     <key>CFBundleShortVersionString</key>
-    <string>2.2.17</string>
+    <string>2.2.18</string>
     <key>CFBundleVersion</key>
-    <string>21</string>
+    <string>22</string>
     <key>CFBundleLocalizations</key>
     <array>
         <string>zh-Hans</string>
