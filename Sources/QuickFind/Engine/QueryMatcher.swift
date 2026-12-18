@@ -28,9 +28,24 @@ public struct SearchOptions: Sendable, Equatable {
 }
 
 public struct CompiledQuery: Sendable {
+    // 编译时决定哪些字面量可安全地做 ASCII 快速排除。
+    enum LiteralFilter: Sendable {
+        case bytes, requiresUnicode, standard
+
+        init(_ value: String) {
+            if !value.isEmpty && value.utf8.allSatisfy({ $0 < 128 }) {
+                self = .bytes
+            } else if value.unicodeScalars.contains(where: { (0x4E00...0x9FFF).contains($0.value) }) {
+                self = .requiresUnicode
+            } else {
+                self = .standard
+            }
+        }
+    }
+
     enum TokenMatcher: Sendable {
-        case substring(needle: String, caseSensitive: Bool, matchPath: Bool)
-        case regex(NSRegularExpression, matchPath: Bool, requiredLowerLiterals: [String])
+        case substring(needle: String, caseSensitive: Bool, matchPath: Bool, filter: LiteralFilter)
+        case regex(NSRegularExpression, matchPath: Bool, requiredLowerLiterals: [(String, LiteralFilter)])
         case extensions(Set<String>)
         case directoryOnly
         case fileOnly
@@ -120,11 +135,11 @@ public struct CompiledQuery: Sendable {
                     .split(whereSeparator: { $0 == "*" || $0 == "?" })
                     .map(String.init)
                     .filter { !$0.isEmpty }
-                clauses.append(Clause(matcher: .regex(regex, matchPath: matchPath, requiredLowerLiterals: literals), negated: negated))
+                clauses.append(Clause(matcher: .regex(regex, matchPath: matchPath, requiredLowerLiterals: literals.map { ($0, LiteralFilter($0)) }), negated: negated))
             } else {
                 let needle = options.caseSensitive ? token : lowerToken
                 clauses.append(Clause(
-                    matcher: .substring(needle: needle, caseSensitive: options.caseSensitive, matchPath: matchPath),
+                    matcher: .substring(needle: needle, caseSensitive: options.caseSensitive, matchPath: matchPath, filter: LiteralFilter(needle)),
                     negated: negated
                 ))
             }
@@ -134,7 +149,7 @@ public struct CompiledQuery: Sendable {
     }
 
     /// Evaluate an entry; returns (score, highlightRangesInName) or nil if it does not match.
-    public func match(entry: FileEntry, options: SearchOptions) -> (Int, [Range<String.Index>])? {
+    public func match(entry: FileEntry, options: SearchOptions, highlightsEnabled: Bool = true) -> (Int, [Range<String.Index>])? {
         switch options.typeFilter {
         case .all:
             break
@@ -148,7 +163,7 @@ public struct CompiledQuery: Sendable {
         var highlights: [Range<String.Index>] = []
 
         for clause in clauses {
-            let result = evaluate(clause.matcher, entry: entry)
+            let result = evaluate(clause.matcher, entry: entry, highlightsEnabled: highlightsEnabled)
             if clause.negated {
                 if result.matched { return nil }
             } else {
@@ -171,10 +186,10 @@ public struct CompiledQuery: Sendable {
         } else if entry.isDirectory {
             score += 15
         }
-        return (score, mergeRanges(highlights))
+        return (score, highlightsEnabled ? mergeRanges(highlights) : [])
     }
 
-    private func evaluate(_ matcher: TokenMatcher, entry: FileEntry) -> (matched: Bool, score: Int, nameHighlightRange: Range<String.Index>?) {
+    private func evaluate(_ matcher: TokenMatcher, entry: FileEntry, highlightsEnabled: Bool) -> (matched: Bool, score: Int, nameHighlightRange: Range<String.Index>?) {
         switch matcher {
         case .directoryOnly:
             return (entry.isDirectory, 50, nil)
@@ -182,12 +197,20 @@ public struct CompiledQuery: Sendable {
             return (!entry.isDirectory, 50, nil)
         case .extensions(let exts):
             return (!entry.isDirectory && exts.contains(entry.fileExtension), 120, nil)
-        case .substring(let needle, let caseSensitive, let matchPath):
+        case .substring(let needle, let caseSensitive, let matchPath, let filter):
             let target: String
             if matchPath {
                 target = caseSensitive ? entry.path : entry.lowerPath
             } else {
                 target = caseSensitive ? entry.name : entry.lowerName
+            }
+            // 别名可能含中文，即便应用文件名是 ASCII 也要完整匹配。
+            if (matchPath ? entry.asciiPath : entry.asciiName) && (matchPath || entry.lowerAlias.isEmpty) {
+                switch filter {
+                case .requiresUnicode: return (false, 0, nil)
+                case .bytes where !Self.containsBytes(target, needle): return (false, 0, nil)
+                default: break
+                }
             }
             if let range = target.range(of: needle) {
                 var tokenScore = 100
@@ -202,7 +225,7 @@ public struct CompiledQuery: Sendable {
                         tokenScore += max(0, 120 - offset * 4)
                     }
                 }
-                let nameRange: Range<String.Index>? = matchPath ? nil : mapRange(range, from: target, to: entry.name)
+                let nameRange: Range<String.Index>? = matchPath || !highlightsEnabled ? nil : mapRange(range, from: target, to: entry.name)
                 return (true, tokenScore, nameRange)
             }
             // Also match localized macOS Application display name (e.g. "微信" -> WeChat.app, "终端" -> Terminal.app)
@@ -223,8 +246,15 @@ public struct CompiledQuery: Sendable {
         case .regex(let regex, let matchPath, let requiredLowerLiterals):
             if !requiredLowerLiterals.isEmpty {
                 let lowerHaystack = matchPath ? entry.lowerPath : entry.lowerName
-                for lit in requiredLowerLiterals where !lowerHaystack.contains(lit) {
-                    return (false, 0, nil)
+                let ascii = matchPath ? entry.asciiPath : entry.asciiName
+                for (literal, filter) in requiredLowerLiterals {
+                    switch filter {
+                    case .requiresUnicode where ascii: return (false, 0, nil)
+                    case .bytes where ascii:
+                        guard Self.containsBytes(lowerHaystack, literal) else { return (false, 0, nil) }
+                    default:
+                        guard lowerHaystack.contains(literal) else { return (false, 0, nil) }
+                    }
                 }
             }
             let target = matchPath ? entry.path : entry.name
@@ -239,9 +269,19 @@ public struct CompiledQuery: Sendable {
             if first.range.length == nsRange.length {
                 tokenScore += 600
             }
-            let highlight = (!matchPath) ? Range(first.range, in: entry.name) : nil
+            let highlight = (highlightsEnabled && !matchPath) ? Range(first.range, in: entry.name) : nil
             return (true, tokenScore, highlight)
         }
+    }
+
+    @inline(__always)
+    private static func containsBytes(_ text: String, _ needle: String) -> Bool {
+        guard text.utf8.count >= needle.utf8.count else { return false }
+        return text.utf8.withContiguousStorageIfAvailable { bytes in
+            needle.utf8.withContiguousStorageIfAvailable { pattern in
+                memmem(bytes.baseAddress!, bytes.count, pattern.baseAddress!, pattern.count) != nil
+            } ?? true
+        } ?? true
     }
 
     private func mapRange(_ range: Range<String.Index>, from source: String, to target: String) -> Range<String.Index>? {

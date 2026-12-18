@@ -1,8 +1,8 @@
 # QuickFind
 
-**Everything for macOS** — A blazing-fast, collapsible-sidebar native macOS productivity suite combining local file search, multi-engine translation, screenshot & annotation studio, desktop screen recording (MP4 trim/compress), and deep disk/app cleaning — built in 100% pure native Swift.
+A native Swift app for macOS with local file search, translation, image preview, screenshot annotation, screen recording, video editing and disk cleanup.
 
-English | [简体中文](./README.zh-CN.md)
+English | [简体中文](./README.zh-CN.md) · [Changelog](./CHANGELOG.md) · [MIT license](./LICENSE)
 
 ![Platform](https://img.shields.io/badge/platform-macOS%2014%2B-black)
 ![Swift](https://img.shields.io/badge/Swift-6.0-F05138?logo=swift&logoColor=white)
@@ -11,20 +11,27 @@ English | [简体中文](./README.zh-CN.md)
 
 ---
 
-## Why QuickFind?
+## What's new in v2.2.17
 
-Windows users have long loved **Everything** for its sub-millisecond filename search with wildcards and regular expressions. On macOS, Spotlight often hides developer directories, build artifacts (`.apk`, `.ipa`, `dist`), and system paths—and lacks instant regex/glob filtering.
+Highlights since v2.2.9
 
-**QuickFind** brings the **Everything** experience natively to macOS, with zero third-party dependencies and a tiny memory footprint, while adding two everyday power tools right inside the same launcher: **instant multi-engine translation** and a **deep app uninstaller & cache cleaner**.
-
----
+| Feature | How it works |
+| --- | --- |
+| In-place translation | Press `⌥↩` once or enable repeated-space translation and tap Space at least four times. QuickFind replaces Chinese text with English without sending the message. |
+| Browser selection | Select webpage text to read, copy or listen to a translation in a floating panel. |
+| Free engines first | Try free engines and local models before calling providers that require an API key. |
+| Custom shortcuts | Assign global shortcuts to six actions in **Preferences → General**. |
+| Screenshot history | Remove individual thumbnails, clear recent captures or clear the clipboard separately. Saved files stay intact. |
+| File indexing | Save small changes separately and keep searching the previous index during a rebuild. |
 
 ## Key Features
 
+In **Preferences → General → Global Hotkeys**, choose a preset or record a shortcut for search, translation, input translation, region capture, fullscreen capture or recording. Use F1–F20 or a combination containing Command, Option or Control. Esc cancels. If registration fails, the previous shortcut stays in place.
+
 ### 1. Instant "Everything-Style" File Search
-- **Sub-10ms Search Across 1M+ Files**: Multi-core breadth-first POSIX scanner (`opendir`/`readdir` using `d_type` directly without per-file `lstat` overhead), persisted as a compact binary index for instant cold starts.
-- **Real-Time `FSEvents` Sync (`O(1)` Incremental Updates)**: Newly compiled `.ipa`/`.apk` artifacts, downloads, renames, and deletions appear or vanish within ~0.2 seconds.
-- **Zero "Ghost" Files**: Top candidates are verified on disk in `< 0.5 ms` before rendering, automatically pruning externally deleted files.
+- QuickFind checks the index every six hours by default and respects existing custom intervals. Searches keep using the last complete index during a rebuild. The initial scan exposes results in batches.
+- FSEvents updates the index between scans. QuickFind saves a binary snapshot and a separate atomic delta for small changes. On launch it restores a matching pair and replays missed events. Automatic searches pause while the search window is hidden.
+- New files can take several seconds to appear if macOS delays file events under load. Paste the full path to open a file before the index catches up.
 - **Rich Query Syntax**:
   - **Substrings & Multi-Keyword AND**: `report 2026`
   - **Wildcards (Glob)**: `*.apk`, `app*.ipa`, `log_?.txt`
@@ -35,7 +42,8 @@ Windows users have long loved **Everything** for its sub-millisecond filename se
 
 ### 2. 1-Step Multi-Engine Translation (`⌥ + T`)
 - Summon directly into an **auto-expanding, scrollable multi-line text box** (`⌥ + T` or `Left ⌥ × 2`), or type `fy <text>` / `t <text>` directly in search.
-- Queries **5 engines concurrently** side-by-side:
+- In **Preferences → Translation**, enable the free-engine preference to try free engines and local Ollama first. If none are available or all fail, time out or return empty results, QuickFind tries enabled API key providers in order until one succeeds.
+- With fallback off, enabled engines run side by side, including
   - **DeepSeek AI** (OpenAI-compatible API, preserves full multi-paragraph structure)
   - **Google Translate** (Free, `POST` support for long multi-paragraph articles)
   - **Youdao Dictionary** (Free word/phrase definitions)
@@ -43,8 +51,14 @@ Windows users have long loved **Everything** for its sub-millisecond filename se
   - **macOS Offline Dictionary** (`DictionaryServices`, zero-latency offline lookup)
 - Built-in native macOS text-to-speech (`🔊`) and instant `↵` / `⌘1–5` copy shortcuts.
 
+- Enable browser selection translation in **Preferences → Translation** and allow QuickFind in macOS **Privacy & Security → Accessibility**. Selecting webpage text with the mouse sends it to enabled engines and opens a floating translation with copy and speech controls. With this option off, select text and press the translation shortcut manually.
+- Enable repeated-space translation under **Preferences → Translation**. Commit the Chinese text first and tap Space four or more times in quick succession. The whole sequence triggers one translation when you stop. QuickFind removes the trigger spaces during replacement and recognizes automatic double-space periods.
+- In supported text fields, press Option-Return once to translate selected Chinese text or the entire field into English. QuickFind checks the field, selection and original text before replacing it in place without a popup or sending the message. If direct insertion has no effect, it temporarily uses the clipboard to paste into the same field and restores the previous contents unless you copied something new.
+
 ### 3. Screenshot & Annotation Studio (`⌥ + A` / `⌥ + ⇧ + A`)
+- Region capture freezes the display under the pointer first, then shows the selection panels above ordinary windows across Spaces. Cropping always uses the frozen image. For menus that close on keypress, use the three-second delay and then open the menu. macOS may restrict protected content.
 - **Region & Fullscreen Capture**: Native `ScreenCaptureKit` Retina capture with crosshair selection HUD and live `W × H` pixel badge.
+- Use × on a thumbnail or clear the recent capture list. Neither action deletes saved files or clears the clipboard. The toolbar trash can clears annotations. The separate clipboard action clears the current system clipboard after confirmation.
 - **Clipboard-First Workflow**: Captures automatically copy to the macOS clipboard (`⌘V` anywhere immediately), and also supports pasting any clipboard image (`⌘V`) or opening disk images for annotation/conversion.
 - **Full Annotation Suite**: Freehand brush, circle/ellipse, rectangle, arrow, banner/inline titles, mosaic pixelation, customizable text watermarks (corner, center, or diagonal tile), multi-color palette, stroke width, and undo/redo.
 - **Multi-Format & Compression**: Export as **PNG, JPG, WebP, or HEIC** in **Original** or **Compressed** mode (quality slider + scale presets with live size comparison), save to a customizable default folder (`⌘S`), or Save As (`⇧⌘S`).
@@ -80,10 +94,12 @@ Windows users have long loved **Everything** for its sub-millisecond filename se
 | Shortcut | Action |
 | :--- | :--- |
 | `Left ⌘ × 2` or `⌘ + ⇧ + Space` | Summon / hide **File Search** globally |
-| `⌥ + T` (or `Left ⌥ × 2`) | Summon / hide **Translator** directly in 1 step |
+| `⌥ + T` (or `Left ⌥ × 2`) | Translate a selection or open the translator |
+| `⌥ + ↩` | Translate selected Chinese or the whole input field into English |
+| Space × 4 or more | Translate the current field when repeated-space translation is enabled |
 | `⌥ + A` / `⌥ + ⇧ + A` | **Region Screenshot** / **Fullscreen Screenshot** globally |
 | `⌥ + R` | Start / stop **Desktop Screen Recording** (MP4) globally |
-| `⌃ + 1` ~ `⌃ + 5` | Switch sidebar modules (Search / Translate / Capture / Recorder / Cleaner) |
+| `⌃ + 1` ~ `⌃ + 6` | Switch sidebar modules (Search / Translate / Viewer / Capture / Recorder / Cleaner) |
 | `⌘ + \` | Toggle collapsible left sidebar |
 | `↵` (Enter) | Open selected file (or copy primary translation) |
 | `⇧ + ↵` | Insert newline in multi-line input box |
@@ -98,6 +114,12 @@ Windows users have long loved **Everything** for its sub-millisecond filename se
 
 ---
 
+## Configuration and privacy
+
+- Browser selection and repeated-space translation are off by default. Input translation requires Accessibility access. Some apps and protected fields do not support reading or replacing text.
+- Enabled online engines receive the text you translate. For offline use, enable only local engines that support your task.
+- Enter your own API keys in **Preferences → Translation**. Personal keys, preferences and file indexes are excluded from this repository. Keep local configuration, logs and signing certificates out of commits.
+
 ## Build & Install
 
 ### Requirements
@@ -105,6 +127,8 @@ Windows users have long loved **Everything** for its sub-millisecond filename se
 - Xcode 16+ or Swift 6.0+ Command Line Tools
 
 ### Quick Build & Install to `/Applications`
+
+Save any unsaved captures or recordings first. The `--install` option quits a running copy of QuickFind. Omit it to build without installing.
 
 ```bash
 git clone https://github.com/GreenJoson/QuickFind.git
@@ -136,4 +160,6 @@ swift test
 
 ## License
 
-Released under the [MIT License](./LICENSE).
+QuickFind is distributed under the [MIT License](./LICENSE). You may use, modify, distribute and sell copies. Include the copyright and permission notices in all copies or substantial portions of the software. The software comes without warranty.
+
+Third-party translation providers set their own terms and fees.

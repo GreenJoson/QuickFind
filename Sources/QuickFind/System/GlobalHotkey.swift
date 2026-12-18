@@ -96,12 +96,8 @@ public final class DoubleTapCommandDetector {
 }
 
 public final class GlobalHotkeyManager {
-    private var hotKeyRef: EventHotKeyRef?
-    private var backupHotKeyRef: EventHotKeyRef?
-    private var translateHotKeyRef: EventHotKeyRef?
-    private var regionCaptureHotKeyRef: EventHotKeyRef?
-    private var fullCaptureHotKeyRef: EventHotKeyRef?
-    private var screenRecordHotKeyRef: EventHotKeyRef?
+    private var bindings: [HotkeyAction: (shortcut: HotkeyPreset, ref: EventHotKeyRef)] = [:]
+    var onShortcutDuringRecording: ((HotkeyPreset) -> Void)?
     private var eventHandlerRef: EventHandlerRef?
 
     // Low-level HID/Session CGEventTap
@@ -131,6 +127,7 @@ public final class GlobalHotkeyManager {
     private let leftOptDetector = DoubleTapCommandDetector(targetKeyCode: DoubleTapCommandDetector.leftOptionKeyCode)
 
     private let onTrigger: () -> Void
+    var onInputTranslation: (() -> Void)?
     public var onTranslateTrigger: (() -> Void)?
     public var onRegionCaptureTrigger: (() -> Void)?
     public var onFullCaptureTrigger: (() -> Void)?
@@ -138,13 +135,6 @@ public final class GlobalHotkeyManager {
     public var onAccessibilityStatusChanged: ((Bool) -> Void)?
 
     private static let signature: OSType = 0x5146_484B // "QFHK"
-    private static let primaryHotKeyId: UInt32 = 1
-    private static let backupHotKeyId: UInt32 = 2
-    private static let translateHotKeyId: UInt32 = 3
-    private static let regionCaptureHotKeyId: UInt32 = 4
-    private static let fullCaptureHotKeyId: UInt32 = 5
-    private static let screenRecordHotKeyId: UInt32 = 6
-
     public init(onTrigger: @escaping () -> Void) {
         self.onTrigger = onTrigger
         installEventHandler()
@@ -185,152 +175,57 @@ public final class GlobalHotkeyManager {
         }
     }
 
-    @discardableResult
-    public func register(preset: HotkeyPreset, promptAccessibilityIfNeeded: Bool = false) -> Bool {
-        if let ref = hotKeyRef { UnregisterEventHotKey(ref); hotKeyRef = nil }
-        if let backup = backupHotKeyRef { UnregisterEventHotKey(backup); backupHotKeyRef = nil }
-        activeLeftCmdMode = nil
-        leftCmdDetector.reset()
-        cancelLongPress()
-
-        if let mode = preset.leftCommandMode {
-            activeLeftCmdMode = mode
-
-            // Zero-permission WindowServer backup hotkey (⌘ + ⇧ + Space)
-            let backupId = EventHotKeyID(signature: Self.signature, id: Self.backupHotKeyId)
-            RegisterEventHotKey(
-                UInt32(kVK_Space),
-                UInt32(cmdKey | shiftKey),
-                backupId,
-                GetApplicationEventTarget(),
-                0,
-                &backupHotKeyRef
-            )
-
-            return ensureModifierMonitors(promptAccessibilityIfNeeded: promptAccessibilityIfNeeded)
+    // 先注册再释放旧组合。若新组合被占用，原快捷键和修饰键监听都保持不变。
+    func register(_ action: HotkeyAction, preset: HotkeyPreset, prompt: Bool = false) -> Bool {
+        guard eventHandlerRef != nil else { return false }
+        let previous = bindings[action]
+        if let shortcut = preset.carbonShortcut {
+            if previous?.shortcut.matches(shortcut) != true {
+                var ref: EventHotKeyRef?
+                let id = EventHotKeyID(signature: Self.signature, id: action.rawValue)
+                let status = RegisterEventHotKey(
+                    shortcut.keyCode, shortcut.modifiers, id, GetApplicationEventTarget(),
+                    OptionBits(kEventHotKeyExclusive), &ref
+                )
+                guard status == noErr, let ref else {
+                    // 冷启动时备用键冲突不应连带禁用原有的双击、长按监听。
+                    if previous == nil && preset.isDoubleLeftCommand {
+                        configureModifier(action, preset: preset, prompt: prompt)
+                    }
+                    return false
+                }
+                bindings[action] = (shortcut, ref)
+                if let previous { UnregisterEventHotKey(previous.ref) }
+            }
+        } else if let previous = bindings.removeValue(forKey: action) {
+            UnregisterEventHotKey(previous.ref)
         }
 
-        refreshModifierMonitorsLifecycle()
-
-        let id = EventHotKeyID(signature: Self.signature, id: Self.primaryHotKeyId)
-        let status = RegisterEventHotKey(
-            preset.keyCode,
-            preset.modifiers,
-            id,
-            GetApplicationEventTarget(),
-            0,
-            &hotKeyRef
-        )
-        return status == noErr
+        configureModifier(action, preset: preset, prompt: prompt)
+        return true
     }
 
-    @discardableResult
-    public func registerTranslate(preset: HotkeyPreset, promptAccessibilityIfNeeded: Bool = false) -> Bool {
-        if let ref = translateHotKeyRef {
-            UnregisterEventHotKey(ref)
-            translateHotKeyRef = nil
+    private func configureModifier(_ action: HotkeyAction, preset: HotkeyPreset, prompt: Bool) {
+        switch action {
+        case .search:
+            activeLeftCmdMode = preset.leftCommandMode
+            leftCmdDetector.reset()
+            cancelLongPress()
+        case .translate:
+            activeDoubleLeftOption = preset.isDoubleLeftOption
+            leftOptDetector.reset()
+        default: return
         }
-        activeDoubleLeftOption = false
-        leftOptDetector.reset()
-
-        guard !preset.isDisabled else {
+        if preset.isDoubleLeftCommand {
+            _ = ensureModifierMonitors(promptAccessibilityIfNeeded: prompt)
+        } else {
             refreshModifierMonitorsLifecycle()
-            return true
         }
-
-        if preset.isDoubleLeftOption {
-            activeDoubleLeftOption = true
-            // Also keep Option + T registered as zero-permission instant backup!
-            let trId = EventHotKeyID(signature: Self.signature, id: Self.translateHotKeyId)
-            RegisterEventHotKey(
-                UInt32(kVK_ANSI_T),
-                UInt32(optionKey),
-                trId,
-                GetApplicationEventTarget(),
-                0,
-                &translateHotKeyRef
-            )
-            return ensureModifierMonitors(promptAccessibilityIfNeeded: promptAccessibilityIfNeeded)
-        }
-
-        refreshModifierMonitorsLifecycle()
-
-        let trId = EventHotKeyID(signature: Self.signature, id: Self.translateHotKeyId)
-        let status = RegisterEventHotKey(
-            preset.keyCode,
-            preset.modifiers,
-            trId,
-            GetApplicationEventTarget(),
-            0,
-            &translateHotKeyRef
-        )
-        return status == noErr
-    }
-
-    @discardableResult
-    public func registerRegionCapture(preset: HotkeyPreset) -> Bool {
-        if let ref = regionCaptureHotKeyRef {
-            UnregisterEventHotKey(ref)
-            regionCaptureHotKeyRef = nil
-        }
-        guard !preset.isDisabled else { return true }
-        let hkId = EventHotKeyID(signature: Self.signature, id: Self.regionCaptureHotKeyId)
-        let status = RegisterEventHotKey(
-            preset.keyCode,
-            preset.modifiers,
-            hkId,
-            GetApplicationEventTarget(),
-            0,
-            &regionCaptureHotKeyRef
-        )
-        return status == noErr
-    }
-
-    @discardableResult
-    public func registerFullCapture(preset: HotkeyPreset) -> Bool {
-        if let ref = fullCaptureHotKeyRef {
-            UnregisterEventHotKey(ref)
-            fullCaptureHotKeyRef = nil
-        }
-        guard !preset.isDisabled else { return true }
-        let hkId = EventHotKeyID(signature: Self.signature, id: Self.fullCaptureHotKeyId)
-        let status = RegisterEventHotKey(
-            preset.keyCode,
-            preset.modifiers,
-            hkId,
-            GetApplicationEventTarget(),
-            0,
-            &fullCaptureHotKeyRef
-        )
-        return status == noErr
-    }
-
-    @discardableResult
-    public func registerScreenRecord(preset: HotkeyPreset) -> Bool {
-        if let ref = screenRecordHotKeyRef {
-            UnregisterEventHotKey(ref)
-            screenRecordHotKeyRef = nil
-        }
-        guard !preset.isDisabled else { return true }
-        let hkId = EventHotKeyID(signature: Self.signature, id: Self.screenRecordHotKeyId)
-        let status = RegisterEventHotKey(
-            preset.keyCode,
-            preset.modifiers,
-            hkId,
-            GetApplicationEventTarget(),
-            0,
-            &screenRecordHotKeyRef
-        )
-        return status == noErr
     }
 
     public func unregisterAll() {
-        if let ref = hotKeyRef { UnregisterEventHotKey(ref); hotKeyRef = nil }
-        if let backup = backupHotKeyRef { UnregisterEventHotKey(backup); backupHotKeyRef = nil }
-        if let tr = translateHotKeyRef { UnregisterEventHotKey(tr); translateHotKeyRef = nil }
-        if let rc = regionCaptureHotKeyRef { UnregisterEventHotKey(rc); regionCaptureHotKeyRef = nil }
-        if let fc = fullCaptureHotKeyRef { UnregisterEventHotKey(fc); fullCaptureHotKeyRef = nil }
-        if let sr = screenRecordHotKeyRef { UnregisterEventHotKey(sr); screenRecordHotKeyRef = nil }
+        for binding in bindings.values { UnregisterEventHotKey(binding.ref) }
+        bindings.removeAll()
         removeCGEventTap()
         removeNSEventFallbackMonitors()
         cancelLongPress()
@@ -374,35 +269,35 @@ public final class GlobalHotkeyManager {
 
     private func fireSearchDebounced() {
         let now = ProcessInfo.processInfo.systemUptime
-        guard (now - lastSearchFireUptime) > 0.22 else { return }
+        guard onShortcutDuringRecording == nil, (now - lastSearchFireUptime) > 0.22 else { return }
         lastSearchFireUptime = now
         onTrigger()
     }
 
     private func fireTranslateDebounced() {
         let now = ProcessInfo.processInfo.systemUptime
-        guard (now - lastTranslateFireUptime) > 0.22 else { return }
+        guard onShortcutDuringRecording == nil, (now - lastTranslateFireUptime) > 0.22 else { return }
         lastTranslateFireUptime = now
         onTranslateTrigger?()
     }
 
     private func fireRegionCaptureDebounced() {
         let now = ProcessInfo.processInfo.systemUptime
-        guard (now - lastCaptureFireUptime) > 0.30 else { return }
+        guard onShortcutDuringRecording == nil, (now - lastCaptureFireUptime) > 0.30 else { return }
         lastCaptureFireUptime = now
         onRegionCaptureTrigger?()
     }
 
     private func fireFullCaptureDebounced() {
         let now = ProcessInfo.processInfo.systemUptime
-        guard (now - lastCaptureFireUptime) > 0.30 else { return }
+        guard onShortcutDuringRecording == nil, (now - lastCaptureFireUptime) > 0.30 else { return }
         lastCaptureFireUptime = now
         onFullCaptureTrigger?()
     }
 
     private func fireScreenRecordDebounced() {
         let now = ProcessInfo.processInfo.systemUptime
-        guard (now - lastRecordFireUptime) > 0.35 else { return }
+        guard onShortcutDuringRecording == nil, (now - lastRecordFireUptime) > 0.35 else { return }
         lastRecordFireUptime = now
         onScreenRecordTrigger?()
     }
@@ -660,17 +555,19 @@ public final class GlobalHotkeyManager {
                 let manager = Unmanaged<GlobalHotkeyManager>.fromOpaque(userData).takeUnretainedValue()
                 let idVal = hkId.id
                 DispatchQueue.main.async {
-                    switch idVal {
-                    case GlobalHotkeyManager.translateHotKeyId:
-                        manager.fireTranslateDebounced()
-                    case GlobalHotkeyManager.regionCaptureHotKeyId:
-                        manager.fireRegionCaptureDebounced()
-                    case GlobalHotkeyManager.fullCaptureHotKeyId:
-                        manager.fireFullCaptureDebounced()
-                    case GlobalHotkeyManager.screenRecordHotKeyId:
-                        manager.fireScreenRecordDebounced()
-                    default:
-                        manager.fireSearchDebounced()
+                    guard let action = HotkeyAction(rawValue: idVal),
+                          let binding = manager.bindings[action] else { return }
+                    if let record = manager.onShortcutDuringRecording {
+                        record(binding.shortcut)
+                        return
+                    }
+                    switch action {
+                    case .search: manager.fireSearchDebounced()
+                    case .translate: manager.fireTranslateDebounced()
+                    case .region: manager.fireRegionCaptureDebounced()
+                    case .full: manager.fireFullCaptureDebounced()
+                    case .record: manager.fireScreenRecordDebounced()
+                    case .inputTranslation: manager.onInputTranslation?()
                     }
                 }
             }

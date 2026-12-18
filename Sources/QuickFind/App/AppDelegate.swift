@@ -5,6 +5,7 @@ import SwiftUI
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var statusItem: NSStatusItem?
     private var statusCountMenuItem: NSMenuItem?
+    private let quickTranslation = QuickTranslationController()
     private var hotkeyManager: GlobalHotkeyManager?
     private var mainPanel: FloatingSearchPanel?
 
@@ -34,6 +35,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         setupMainPanel(settings: settings)
         setupStatusBar()
         setupGlobalHotkeys()
+        quickTranslation.configureWebSelection(settings.webSelection)
+        quickTranslation.configureRepeatedSpace(settings.repeatedSpaceTranslation)
 
         fileIndex.start(autoReindexMinutes: settings.autoReindexMinutes)
 
@@ -98,10 +101,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: - Wiring
 
     private func wireCallbacks(settings: AppSettings) {
+        searchViewModel.isSearchVisible = { [weak self] in
+            guard let self, let panel = self.mainPanel else { return false }
+            return self.workspaceState.activeTab == .search && panel.isVisible && !panel.isMiniaturized && !NSApp.isHidden
+        }
         workspaceState.onTabChanged = { [weak self] tab in
             guard let self = self else { return }
             switch tab {
             case .search:
+                self.searchViewModel.refreshIfNeeded()
                 if self.searchViewModel.isTranslationMode {
                     self.searchViewModel.isTranslationMode = false
                 }
@@ -190,26 +198,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return [num]
         }
 
-        settings.onHotkeyChanged = { [weak self] preset in
-            let ok = self?.hotkeyManager?.register(preset: preset, promptAccessibilityIfNeeded: true) ?? false
-            AppSettings.shared.hotkeyRegistrationOK = ok
-            self?.rebuildStatusMenu()
+        settings.onRepeatedSpaceChanged = { [weak self] enabled in
+            self?.quickTranslation.configureRepeatedSpace(enabled)
         }
-        settings.onTranslateHotkeyChanged = { [weak self] preset in
-            _ = self?.hotkeyManager?.registerTranslate(preset: preset, promptAccessibilityIfNeeded: true)
-            self?.rebuildStatusMenu()
+        settings.onWebSelectionChanged = { [weak self] enabled in
+            self?.quickTranslation.configureWebSelection(enabled)
         }
-        settings.onRegionCaptureHotkeyChanged = { [weak self] preset in
-            _ = self?.hotkeyManager?.registerRegionCapture(preset: preset)
-            self?.rebuildStatusMenu()
+        settings.registerHotkey = { [weak self] action, preset in
+            self?.hotkeyManager?.register(action, preset: preset, prompt: true) ?? false
         }
-        settings.onFullCaptureHotkeyChanged = { [weak self] preset in
-            _ = self?.hotkeyManager?.registerFullCapture(preset: preset)
-            self?.rebuildStatusMenu()
-        }
-        settings.onScreenRecordHotkeyChanged = { [weak self] preset in
-            _ = self?.hotkeyManager?.registerScreenRecord(preset: preset)
-            self?.rebuildStatusMenu()
+        settings.onHotkeyChanged = { [weak self] in self?.rebuildStatusMenu() }
+        settings.onShortcutRecordingChanged = { [weak self] handler in
+            self?.hotkeyManager?.onShortcutDuringRecording = handler
         }
         settings.onAutoReindexIntervalChanged = { [weak self] minutes in
             self?.fileIndex.configureAutoReindex(minutes: minutes)
@@ -258,6 +258,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if self.workspaceState.activeTab == .search || self.workspaceState.activeTab == .translate {
                 self.workspaceState.bumpFocus()
                 self.searchViewModel.verifyVisibleMatchesOnShow()
+                self.searchViewModel.refreshIfNeeded()
             }
         }
         panel.onSelectTab = { [weak self] tab in
@@ -479,8 +480,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         manager.onTranslateTrigger = { [weak self] in
             Task { @MainActor in
-                self?.toggleTranslationPanel()
+                self?.quickTranslation.translateSelection { [weak self] in
+                    self?.toggleTranslationPanel()
+                }
             }
+        }
+        manager.onInputTranslation = { [weak self] in
+            Task { @MainActor in self?.quickTranslation.translateInput() }
         }
         manager.onRegionCaptureTrigger = { [weak self] in
             Task { @MainActor in
@@ -504,12 +510,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
 
-        let ok = manager.register(preset: settings.currentHotkey, promptAccessibilityIfNeeded: true)
-        _ = manager.registerTranslate(preset: settings.currentTranslateHotkey, promptAccessibilityIfNeeded: false)
-        _ = manager.registerRegionCapture(preset: settings.currentRegionCaptureHotkey)
-        _ = manager.registerFullCapture(preset: settings.currentFullCaptureHotkey)
-        _ = manager.registerScreenRecord(preset: settings.currentScreenRecordHotkey)
-        settings.hotkeyRegistrationOK = ok
+        for action in HotkeyAction.allCases {
+            if !manager.register(action, preset: action.current(in: settings), prompt: action == .search) {
+                settings.unavailableHotkeys.insert(action)
+            }
+        }
         hotkeyManager = manager
     }
 

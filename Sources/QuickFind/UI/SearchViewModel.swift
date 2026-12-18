@@ -59,7 +59,26 @@ public final class SearchViewModel: ObservableObject {
     private var translationGeneration: UInt64 = 0
     private var isSearchInFlight: Bool = false
     private var matchesBelongToQuery: String = ""
+    var isSearchVisible: () -> Bool = { true }
+    private var refreshPending = false
+    private var refreshTask: Task<Void, Never>?
     private var lastAutoRefreshTime: CFAbsoluteTime = 0
+
+    func refreshIfNeeded() {
+        guard refreshPending, !isSearchInFlight, isSearchVisible(), !isEffectivelyTranslating else { return }
+        triggerSearch()
+    }
+
+    private func scheduleRefresh() {
+        guard refreshPending, !isSearchInFlight, refreshTask == nil, isSearchVisible() else { return }
+        let delay = max(0, 1.5 - (CFAbsoluteTimeGetCurrent() - lastAutoRefreshTime))
+        refreshTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled else { return }
+            self?.refreshTask = nil
+            self?.refreshIfNeeded()
+        }
+    }
 
     public init(fileIndex: FileIndex, settings: AppSettings? = nil) {
         self.fileIndex = fileIndex
@@ -78,15 +97,12 @@ public final class SearchViewModel: ObservableObject {
                     return
                 }
 
-                // Never let rapid 400ms background scan progress cancel an in-flight search!
+                self.refreshPending = true
+                guard self.isSearchVisible() else { return }
                 if !stats.isIndexing && wasIndexing {
-                    self.triggerSearch()
-                } else if !self.isSearchInFlight {
-                    let now = CFAbsoluteTimeGetCurrent()
-                    if now - self.lastAutoRefreshTime >= 1.5 {
-                        self.lastAutoRefreshTime = now
-                        self.triggerSearch()
-                    }
+                    self.refreshIfNeeded()
+                } else {
+                    self.scheduleRefresh()
                 }
             }
         }
@@ -246,12 +262,17 @@ public final class SearchViewModel: ObservableObject {
     }
 
     public func triggerSearch() {
+        refreshTask?.cancel()
+        refreshTask = nil
+        refreshPending = false
+        lastAutoRefreshTime = CFAbsoluteTimeGetCurrent()
         let currentQuery = query
         let currentOptions = options
         let limit = settings.maxResults
 
         if currentQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             isSearchInFlight = false
+            fileIndex.cancelSearch()
             matchesBelongToQuery = ""
             matches = []
             totalMatches = 0
@@ -271,6 +292,7 @@ public final class SearchViewModel: ObservableObject {
                 guard let self = self else { return }
                 guard self.query == currentQuery, self.options == currentOptions else { return }
                 self.isSearchInFlight = false
+                defer { self.scheduleRefresh() }
                 self.matchesBelongToQuery = currentQuery
                 self.matches = outcome.matches
                 self.totalMatches = outcome.totalMatches

@@ -279,7 +279,7 @@ struct SearchView: View {
         } else if viewModel.translationResults.isEmpty && viewModel.isTranslating {
             VStack(spacing: 10) {
                 ProgressView()
-                Text("正在并发请求翻译引擎…")
+                Text("正在请求翻译引擎…")
                     .font(.system(size: 12.5))
                     .foregroundStyle(.secondary)
             }
@@ -289,7 +289,7 @@ struct SearchView: View {
                 LazyVStack(spacing: 8) {
                     let validList = viewModel.translationResults.filter { !$0.text.isEmpty }
                     ForEach(viewModel.translationResults) { result in
-                        let copyShortcutIdx = validList.firstIndex(where: { $0.engine == result.engine })
+                        let copyShortcutIdx = validList.firstIndex(where: { $0.id == result.id })
                         TranslationResultCard(
                             result: result,
                             shortcutNumber: copyShortcutIdx.map { $0 + 1 },
@@ -470,7 +470,7 @@ struct SearchView: View {
             } else if viewModel.isEffectivelyTranslating {
                 if viewModel.isTranslating {
                     ProgressView().controlSize(.mini)
-                    Text("正在并发翻译…")
+                    Text("正在翻译…")
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
                 } else {

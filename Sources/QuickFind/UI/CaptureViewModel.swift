@@ -78,6 +78,7 @@ public final class CaptureViewModel: ObservableObject {
     public var onShowCaptureTab: (() -> Void)?
     public var excludedWindowNumbersProvider: (() -> [Int])?
 
+    private var captureInProgress = false
     private let overlayController = RegionSelectionOverlayController()
     private let countdownHUD = CaptureCountdownHUD()
     private var sizeEstimateTask: Task<Void, Never>?
@@ -119,81 +120,56 @@ public final class CaptureViewModel: ObservableObject {
     // MARK: - Capture Flows
 
     public func startRegionCapture(delaySeconds: Int = 0) {
-        errorMessage = nil
-        let shouldHide = hideMainWindowOnCapture
-        if shouldHide {
-            onHideMainWindowForCapture?()
-        }
-
-        let performFreezeAndSelect: @MainActor () -> Void = { [weak self] in
-            guard let self = self else { return }
-            Task { @MainActor [weak self] in
-                guard let self = self else { return }
-                let excluded = shouldHide ? (self.excludedWindowNumbersProvider?() ?? []) : []
-                // Grab freeze-frame snapshots FIRST so menus/popovers/hover tooltips stay frozen!
-                let freezeFrames: [CGDirectDisplayID: CGImage]?
-                do {
-                    freezeFrames = try await ScreenCaptureService.captureAllDisplayFreezeFrames(excludingWindowNumbers: excluded)
-                } catch {
-                    self.errorMessage = error.localizedDescription
-                    self.onShowCaptureTab?()
-                    return
-                }
-
-                self.overlayController.beginSelection(
-                    hint: "拖拽框选局部截图区域（画面已定格）",
-                    freezeFrames: freezeFrames
-                ) { [weak self] region in
-                    guard let self = self else { return }
-                    guard let region = region else {
-                        self.onShowCaptureTab?()
-                        return
-                    }
-                    if let frozen = freezeFrames?[region.displayID],
-                       let cropped = ScreenCaptureService.cropFreezeFrame(frozen, region: region) {
-                        self.acceptCapturedImage(cropped, title: "局部截图")
-                        return
-                    }
-                    Task { @MainActor [weak self] in
-                        guard let self = self else { return }
-                        do {
-                            let img = try await ScreenCaptureService.captureRegion(region, excludingWindowNumbers: excluded)
-                            self.acceptCapturedImage(img, title: "局部截图")
-                        } catch {
-                            self.errorMessage = error.localizedDescription
-                            self.onShowCaptureTab?()
-                        }
-                    }
-                }
-            }
-        }
-
-        if delaySeconds > 0 {
-            countdownHUD.runCountdown(seconds: delaySeconds, completion: performFreezeAndSelect)
-        } else {
-            let waitSec: Double = shouldHide ? 0.14 : 0.02
-            DispatchQueue.main.asyncAfter(deadline: .now() + waitSec) {
-                performFreezeAndSelect()
-            }
-        }
+        startCapture(region: true, delaySeconds: delaySeconds)
     }
 
     public func startFullscreenCapture(delaySeconds: Int = 0) {
+        startCapture(region: false, delaySeconds: delaySeconds)
+    }
+
+    private func startCapture(region: Bool, delaySeconds: Int) {
+        guard !captureInProgress else { return }
+        captureInProgress = true
         errorMessage = nil
         let shouldHide = hideMainWindowOnCapture
-        if shouldHide {
-            onHideMainWindowForCapture?()
-        }
+        // 即时截图通过过滤器排除主窗口，先抓图再隐藏，避免改变前台应用和菜单状态。
+        if shouldHide && delaySeconds > 0 { onHideMainWindowForCapture?() }
 
-        let performCapture: @MainActor () -> Void = { [weak self] in
-            guard let self = self else { return }
+        let capture: @MainActor () -> Void = { [weak self] in
             Task { @MainActor [weak self] in
-                guard let self = self else { return }
+                guard let self else { return }
+                let excluded = shouldHide ? (self.excludedWindowNumbersProvider?() ?? []) : []
                 do {
-                    let excluded = shouldHide ? (self.excludedWindowNumbersProvider?() ?? []) : []
-                    let img = try await ScreenCaptureService.captureFullscreen(excludingWindowNumbers: excluded)
-                    self.acceptCapturedImage(img, title: "全屏截图")
+                    if !region {
+                        let image = try await ScreenCaptureService.captureFullscreen(excludingWindowNumbers: excluded)
+                        self.captureInProgress = false
+                        self.acceptCapturedImage(image, title: "全屏截图")
+                        return
+                    }
+
+                    let frames = try await ScreenCaptureService.captureAllDisplayFreezeFrames(excludingWindowNumbers: excluded)
+                    if shouldHide { self.onHideMainWindowForCapture?() }
+                    self.overlayController.beginSelection(
+                        hint: "拖拽框选局部截图区域（画面已定格）",
+                        freezeFrames: frames
+                    ) { [weak self] selection in
+                        guard let self else { return }
+                        self.captureInProgress = false
+                        guard let selection else {
+                            self.onShowCaptureTab?()
+                            return
+                        }
+                        // 只裁剪用户看到的定格帧，失败时禁止重新截取已经变化的桌面。
+                        guard let frozen = frames[selection.displayID],
+                              let cropped = ScreenCaptureService.cropFreezeFrame(frozen, region: selection) else {
+                            self.errorMessage = "无法裁剪定格画面，请重新截图。"
+                            self.onShowCaptureTab?()
+                            return
+                        }
+                        self.acceptCapturedImage(cropped, title: "局部截图")
+                    }
                 } catch {
+                    self.captureInProgress = false
                     self.errorMessage = error.localizedDescription
                     self.onShowCaptureTab?()
                 }
@@ -201,12 +177,9 @@ public final class CaptureViewModel: ObservableObject {
         }
 
         if delaySeconds > 0 {
-            countdownHUD.runCountdown(seconds: delaySeconds, completion: performCapture)
+            countdownHUD.runCountdown(seconds: delaySeconds, completion: capture)
         } else {
-            let waitSec: Double = shouldHide ? 0.16 : 0.02
-            DispatchQueue.main.asyncAfter(deadline: .now() + waitSec) {
-                performCapture()
-            }
+            capture()
         }
     }
 
@@ -295,21 +268,49 @@ public final class CaptureViewModel: ObservableObject {
     }
 
     public func selectHistoryItem(_ item: CaptureHistoryItem) {
-        guard selectedHistoryID != item.id else { return }
+        guard selectedHistoryID != item.id,
+              let target = history.first(where: { $0.id == item.id }) else { return }
         persistCurrentAnnotationsToHistory()
-        selectedHistoryID = item.id
-        currentImage = item.baseImage
-        currentTitle = item.title
-        if let fresh = history.first(where: { $0.id == item.id }) {
-            annotations = fresh.annotations
-            redoStack = fresh.redoStack
-            lastSavedURL = fresh.savedURL
-        } else {
-            annotations = item.annotations
-            redoStack = item.redoStack
-            lastSavedURL = item.savedURL
+        displayHistoryItem(target)
+    }
+
+    // 历史只持有内存中的画面和标注，移除记录不操作原文件或剪贴板。
+    func removeHistoryItem(id: UUID) {
+        guard let index = history.firstIndex(where: { $0.id == id }) else { return }
+        history.remove(at: index)
+        if selectedHistoryID == id {
+            displayHistoryItem(history.isEmpty ? nil : history[min(index, history.count - 1)])
         }
+        showStatus("已从最近截图移除")
+    }
+
+    func clearClipboard(ifUnchanged version: Int) {
+        let board = NSPasteboard.general
+        guard board.changeCount == version else {
+            showStatus("剪贴板已有新内容，未清空")
+            return
+        }
+        board.clearContents()
+        showStatus("已清空系统剪贴板")
+    }
+
+    func clearHistory() {
+        history.removeAll()
+        displayHistoryItem(nil)
+        showStatus("已清空最近截图")
+    }
+
+    private func displayHistoryItem(_ item: CaptureHistoryItem?) {
+        selectedHistoryID = item?.id
+        currentImage = item?.baseImage
+        currentTitle = item?.title ?? "未加载截图"
+        annotations = item?.annotations ?? []
+        redoStack = item?.redoStack ?? []
+        lastSavedURL = item?.savedURL
+        pendingText = ""
         errorMessage = nil
+        originalByteEstimate = nil
+        outputByteEstimate = nil
         scheduleSizeEstimate()
     }
 

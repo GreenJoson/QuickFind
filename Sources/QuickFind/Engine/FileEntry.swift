@@ -5,8 +5,33 @@ public struct FileEntry: Identifiable, Hashable, Sendable {
     public let name: String
     public let lowerName: String
     public let lowerPath: String
-    public let lowerAlias: String
-    public let parentPath: String
+    // 普通文件无需为稀疏的应用别名或自定义父目录保留两份字符串。
+    private final class Details: Hashable, Sendable {
+        let alias: String
+        let parent: String?
+
+        init(alias: String, parent: String?) {
+            self.alias = alias
+            self.parent = parent
+        }
+
+        static func == (lhs: Details, rhs: Details) -> Bool {
+            lhs.alias == rhs.alias && lhs.parent == rhs.parent
+        }
+
+        func hash(into hasher: inout Hasher) {
+            hasher.combine(alias)
+            hasher.combine(parent)
+        }
+    }
+    private let details: Details?
+    public var lowerAlias: String { details?.alias ?? "" }
+    // 父目录只在展示结果时使用，避免缓存恢复时为每条记录再分配一份路径。
+    public var parentPath: String {
+        details?.parent ?? (path == "/" ? "/" : (path as NSString).deletingLastPathComponent)
+    }
+    let asciiName: Bool
+    let asciiPath: Bool
     public let isDirectory: Bool
     public let size: Int64
     public let modifiedAt: TimeInterval
@@ -17,26 +42,35 @@ public struct FileEntry: Identifiable, Hashable, Sendable {
     public init(
         path: String,
         name: String,
-        parentPath: String,
+        parentPath: String? = nil,
         isDirectory: Bool,
         size: Int64,
         modifiedAt: TimeInterval,
         aliasName: String? = nil
     ) {
         self.path = path
-        let normalizedName = Self.normalizeConfusableHyphens(name.precomposedStringWithCanonicalMapping)
-        self.name = name.precomposedStringWithCanonicalMapping
-        self.lowerName = normalizedName.lowercased()
-        self.lowerPath = Self.normalizeConfusableHyphens(path.precomposedStringWithCanonicalMapping).lowercased()
-        if let alias = aliasName?.precomposedStringWithCanonicalMapping, !alias.isEmpty {
-            self.lowerAlias = Self.normalizeConfusableHyphens(alias).lowercased()
-        } else {
-            self.lowerAlias = ""
-        }
-        self.parentPath = parentPath
         self.isDirectory = isDirectory
         self.size = size
         self.modifiedAt = modifiedAt
+        let asciiName = name.utf8.allSatisfy { $0 < 128 }
+        let asciiPath = path.utf8.allSatisfy { $0 < 128 }
+        self.asciiName = asciiName
+        self.asciiPath = asciiPath
+        self.name = asciiName ? name : name.precomposedStringWithCanonicalMapping
+        self.lowerName = Self.fold(self.name, ascii: asciiName)
+        self.lowerPath = Self.fold(path, ascii: asciiPath)
+        let alias = aliasName.map { Self.normalizeConfusableHyphens($0.precomposedStringWithCanonicalMapping).lowercased() } ?? ""
+        let parent = parentPath.flatMap { $0 == (path as NSString).deletingLastPathComponent ? nil : $0 }
+        details = alias.isEmpty && parent == nil ? nil : Details(alias: alias, parent: parent)
+    }
+
+    // 保留完整路径搜索的热数据。已经规范化的小写字符串直接共享原始缓冲区。
+    private static func fold(_ value: String, ascii: Bool) -> String {
+        if ascii {
+            return value.utf8.contains(where: { (65...90).contains($0) }) ? value.lowercased() : value
+        }
+        let folded = normalizeConfusableHyphens(value.precomposedStringWithCanonicalMapping).lowercased()
+        return folded.utf8.elementsEqual(value.utf8) ? value : folded
     }
 
     /// Normalizes LLM/typographic dashes (U+2010..U+2014, U+2212) to ASCII '-' so pasted filenames always match.
@@ -75,6 +109,7 @@ public struct FileEntry: Identifiable, Hashable, Sendable {
     }
 
     public func displayParent(homePath: String) -> String {
+        let parentPath = self.parentPath
         if parentPath == homePath {
             return "~"
         }

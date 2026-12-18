@@ -22,7 +22,8 @@ public enum DirectPathResolver {
     public static func resolve(
         rawQuery: String,
         options: SearchOptions,
-        limit: Int = 250
+        limit: Int = 250,
+        isCancelled: () -> Bool = { false }
     ) -> DirectPathResolution? {
         guard let candidate = extractRawPathCandidate(from: rawQuery) else {
             return nil
@@ -46,7 +47,8 @@ public enum DirectPathResolver {
                         atPath: entry.path,
                         nameFilter: nil,
                         options: options,
-                        limit: max(1, limit - results.count)
+                        limit: max(1, limit - results.count),
+                        isCancelled: isCancelled
                     )
                     results.append(contentsOf: children)
                 }
@@ -75,7 +77,8 @@ public enum DirectPathResolver {
                     atPath: validParent,
                     nameFilter: partialName,
                     options: options,
-                    limit: limit
+                    limit: limit,
+                    isCancelled: isCancelled
                 )
                 if !matchedChildren.isEmpty {
                     return DirectPathResolution(
@@ -106,7 +109,8 @@ public enum DirectPathResolver {
                         atPath: ancestorEntry.path,
                         nameFilter: nil,
                         options: options,
-                        limit: max(1, limit - 1)
+                        limit: max(1, limit - 1),
+                        isCancelled: isCancelled
                     )
                     results.append(contentsOf: children)
                     return DirectPathResolution(
@@ -213,11 +217,9 @@ public enum DirectPathResolver {
         let nsPath = path as NSString
         let rawName = nsPath.lastPathComponent
         let name = rawName.isEmpty ? "/" : rawName
-        let parent = path == "/" ? "/" : nsPath.deletingLastPathComponent
         return FileEntry(
             path: path,
             name: name,
-            parentPath: parent,
             isDirectory: isDir,
             size: isDir ? 0 : Int64(st.st_size),
             modifiedAt: TimeInterval(st.st_mtimespec.tv_sec)
@@ -251,7 +253,8 @@ public enum DirectPathResolver {
         atPath dirPath: String,
         nameFilter: String?,
         options: SearchOptions,
-        limit: Int
+        limit: Int,
+        isCancelled: () -> Bool
     ) -> [SearchMatch] {
         guard let dir = opendir(dirPath) else { return [] }
         defer { closedir(dir) }
@@ -270,7 +273,10 @@ public enum DirectPathResolver {
 
         var collected: [SearchMatch] = []
 
+        var visited = 0
         while let direntPtr = readdir(dir) {
+            visited += 1
+            if visited & 127 == 0 && isCancelled() { return [] }
             let nameLen = Int(direntPtr.pointee.d_namlen)
             guard nameLen > 0 else { continue }
             let name = withUnsafePointer(to: &direntPtr.pointee.d_name) { ptr in

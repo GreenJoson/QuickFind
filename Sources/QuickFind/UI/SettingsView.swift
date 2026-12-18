@@ -62,71 +62,7 @@ struct SettingsView: View {
             }
 
             Section(L10n.t("全局快捷键")) {
-                Picker("文件搜索快捷键", selection: $settings.hotkeyPresetId) {
-                    ForEach(HotkeyPreset.allPresets) { preset in
-                        Text(preset.label).tag(preset.id)
-                    }
-                }
-                .pickerStyle(.menu)
-
-                Picker("直接翻译快捷键", selection: $settings.translateHotkeyPresetId) {
-                    ForEach(HotkeyPreset.allTranslatePresets) { preset in
-                        Text(preset.label).tag(preset.id)
-                    }
-                }
-                .pickerStyle(.menu)
-
-                Picker("局部截图快捷键", selection: $settings.regionCaptureHotkeyPresetId) {
-                    ForEach(HotkeyPreset.allRegionCapturePresets) { preset in
-                        Text(preset.label).tag(preset.id)
-                    }
-                }
-                .pickerStyle(.menu)
-
-                Picker("全屏截图快捷键", selection: $settings.fullCaptureHotkeyPresetId) {
-                    ForEach(HotkeyPreset.allFullCapturePresets) { preset in
-                        Text(preset.label).tag(preset.id)
-                    }
-                }
-                .pickerStyle(.menu)
-
-                Picker("桌面录屏快捷键", selection: $settings.screenRecordHotkeyPresetId) {
-                    ForEach(HotkeyPreset.allScreenRecordPresets) { preset in
-                        Text(preset.label).tag(preset.id)
-                    }
-                }
-                .pickerStyle(.menu)
-
-                if settings.hotkeyRegistrationOK {
-                    Text(settings.currentHotkey.leftCommandMode == .doubleTap
-                        ? "已全局生效：连按两次左 ⌘ 即可呼出（同时保留免权限备用快捷键 ⌘ + ⇧ + 空格）。"
-                        : settings.currentHotkey.leftCommandMode == .longPress
-                        ? "已全局生效：按住左 ⌘ 0.55 秒即可呼出（同时保留免权限备用快捷键 ⌘ + ⇧ + 空格）。"
-                        : "已生效：系统级快捷键，无需任何权限即可在任意软件下唤起。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                } else if settings.currentHotkey.isDoubleLeftCommand {
-                    VStack(alignment: .leading, spacing: 6) {
-                        Text("提示：备用快捷键「⌘ + ⇧ + 空格」目前已直接生效！若「左 ⌘ × 2」尚未响应，请在系统设置 → 输入监控里把 QuickFind 的开关关掉再重新打开一次即可。")
-                            .font(.caption)
-                            .foregroundStyle(.orange)
-                        HStack(spacing: 8) {
-                            Button("打开输入监控设置") {
-                                GlobalHotkeyManager.openInputMonitoringSettings()
-                            }
-                            .controlSize(.small)
-
-                            Button("打开辅助功能设置") {
-                                GlobalHotkeyManager.openAccessibilitySettings()
-                            }
-                            .controlSize(.small)
-                        }
-                    }
-                } else {
-                    Text("当前快捷键可能已被其他应用占用，请切换其他组合。")
-                        .font(.caption)
-                        .foregroundStyle(.orange)
-                }
+                HotkeyPreferences(settings: settings)
             }
 
             Section("系统与性能") {
@@ -166,9 +102,9 @@ struct SettingsView: View {
 
                 Picker("定时全量校验索引", selection: $settings.autoReindexMinutes) {
                     Text("每 15 分钟").tag(15)
-                    Text("每 30 分钟（推荐）").tag(30)
+                    Text("每 30 分钟").tag(30)
                     Text("每 1 小时").tag(60)
-                    Text("每 6 小时").tag(360)
+                    Text("每 6 小时（推荐）").tag(IndexConfig.defaultReindexMinutes)
                     Text("关闭（仅实时监听）").tag(0)
                 }
                 .pickerStyle(.menu)
@@ -305,15 +241,54 @@ struct SettingsView: View {
 
     // MARK: - Translation Tab
 
+    private func translationLabel(_ title: String, detail: String) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+            Text(detail)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .multilineTextAlignment(.leading)
+    }
+
     private var translationTab: some View {
         let enabledCount = settings.aiProviders.filter(\.enabled).count
         let selectedIdx = settings.aiProviders.firstIndex(where: { $0.id == selectedAIProviderId }) ?? 0
 
         return Form {
             Section {
+                Toggle(isOn: $settings.webSelection) {
+                    translationLabel("网页划词翻译", detail: "选中文字自动弹出译文。关闭后仍可用快捷键翻译。")
+                }
+                Toggle(isOn: $settings.repeatedSpaceTranslation) {
+                    translationLabel("连按空格转英文", detail: "选词后连按 \(AppSettings.minimumSpaceTaps) 次或更多，停下后翻译一次。长按无效。")
+                }
+                HStack {
+                    translationLabel("输入翻译快捷键", detail: "优先翻译选区，直接替换为英文，不发送消息。")
+                    Spacer()
+                    Text(settings.currentInputHotkey.label).foregroundStyle(.secondary)
+                    Button("辅助功能权限…") { GlobalHotkeyManager.openAccessibilitySettings() }
+                }
+            } footer: {
+                Text("原文会发送给已启用的翻译引擎。必要时会临时使用并还原剪贴板。")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.leading)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+
+            Section {
+                Toggle(isOn: $settings.aiFallbackOnly) {
+                    translationLabel("免费翻译优先", detail: "免费引擎和本地模型都无结果时，依次调用付费 API，成功即停。")
+                }
+            }
+
+            Section {
                 VStack(alignment: .leading, spacing: 10) {
                     HStack {
-                        Text("已启用 \(enabledCount) 个 AI 翻译厂商（支持多厂商同时并发对照）")
+                        Text("已启用 \(enabledCount) 个 AI 翻译厂商")
                             .font(.system(size: 11.5, weight: .medium))
                             .foregroundStyle(.secondary)
                         Spacer()

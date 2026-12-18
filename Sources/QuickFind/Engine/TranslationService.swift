@@ -268,6 +268,10 @@ public struct TranslationResult: Identifiable, Sendable {
     public let needsApiKey: Bool
 
     public var id: String { uniqueId }
+    var hasUsableText: Bool {
+        error == nil && !needsApiKey && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
     public var displayTitle: String { providerTitle ?? engine.rawValue }
 
     public init(
@@ -301,6 +305,7 @@ public struct TranslationConfig: Sendable {
     public let deepseekBaseURL: String
     public let deepseekModel: String
     public let aiProviders: [AIProviderProfile]
+    public let aiFallbackOnly: Bool
     public let enableGoogle: Bool
     public let enableYoudao: Bool
     public let enableMyMemory: Bool
@@ -312,6 +317,7 @@ public struct TranslationConfig: Sendable {
         deepseekBaseURL: String,
         deepseekModel: String,
         aiProviders: [AIProviderProfile] = [],
+        aiFallbackOnly: Bool = false,
         enableGoogle: Bool,
         enableYoudao: Bool,
         enableMyMemory: Bool,
@@ -322,6 +328,7 @@ public struct TranslationConfig: Sendable {
         self.deepseekBaseURL = deepseekBaseURL
         self.deepseekModel = deepseekModel
         self.aiProviders = aiProviders
+        self.aiFallbackOnly = aiFallbackOnly
         self.enableGoogle = enableGoogle
         self.enableYoudao = enableYoudao
         self.enableMyMemory = enableMyMemory
@@ -379,86 +386,85 @@ public final class TranslationService: @unchecked Sendable {
 
     // MARK: - Concurrent Multi-Engine Translation
 
+    public enum Purpose { case comparison, selection, input }
+
+    @discardableResult
     public func translateAll(
         text: String,
         target: TranslationTargetLanguage,
         config: TranslationConfig,
+        purpose: Purpose = .comparison,
         onResult: @escaping @Sendable (TranslationResult) -> Void
-    ) async {
+    ) async -> TranslationResult? {
         let cleanText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !cleanText.isEmpty else { return }
+        guard !cleanText.isEmpty else { return nil }
 
         let resolved = Self.resolveLanguages(text: cleanText, target: target)
         let isSingleShortTerm = !cleanText.contains("\n") && cleanText.split(separator: " ").count <= 3 && cleanText.count <= 40
 
-        await withTaskGroup(of: Void.self) { group in
-            let enabledProviders = config.aiProviders.filter(\.enabled)
-            if !enabledProviders.isEmpty {
-                for provider in enabledProviders {
-                    group.addTask {
-                        let result = await self.translateWithOpenAICompatible(
-                            text: cleanText,
-                            target: resolved.target,
-                            provider: provider
-                        )
-                        onResult(result)
-                    }
-                }
-            } else if config.aiProviders.isEmpty && config.enableDeepSeek {
-                let legacy = AIProviderProfile(
-                    id: "deepseek",
-                    name: "DeepSeek AI",
-                    enabled: true,
-                    apiKey: config.deepseekApiKey,
-                    baseURL: config.deepseekBaseURL,
-                    model: config.deepseekModel,
-                    requiresApiKey: true
-                )
+        guard !Task.isCancelled else { return nil }
+        var providers = config.aiProviders.filter(\.enabled)
+        if config.aiProviders.isEmpty && config.enableDeepSeek {
+            providers.append(AIProviderProfile(
+                id: "deepseek", name: "DeepSeek AI", enabled: true,
+                apiKey: config.deepseekApiKey, baseURL: config.deepseekBaseURL,
+                model: config.deepseekModel, requiresApiKey: true
+            ))
+        }
+
+        // 免费引擎与本地模型并发，逐条显示结果。等所有候选结束再决定是否调用付费接口。
+        let firstResult = await withTaskGroup(of: TranslationResult?.self, returning: TranslationResult?.self) { group in
+            for provider in providers where !config.aiFallbackOnly || !provider.requiresApiKey {
                 group.addTask {
-                    let result = await self.translateWithOpenAICompatible(
-                        text: cleanText,
-                        target: resolved.target,
-                        provider: legacy
-                    )
-                    onResult(result)
+                    await self.translateWithOpenAICompatible(text: cleanText, target: resolved.target, provider: provider)
                 }
             }
-
             if config.enableGoogle {
                 group.addTask {
-                    let result = await self.translateWithGoogle(text: cleanText, target: resolved.target)
-                    onResult(result)
+                    await self.translateWithGoogle(text: cleanText, target: resolved.target)
                 }
             }
-
-            if config.enableYoudao && isSingleShortTerm {
+            if purpose != .input && config.enableYoudao && isSingleShortTerm {
                 group.addTask {
                     let result = await self.lookupWithYoudao(text: cleanText, target: resolved.target)
-                    if result.error == nil || !result.text.isEmpty {
-                        onResult(result)
-                    }
+                    return result.hasUsableText ? result : nil
                 }
             }
-
             if config.enableMyMemory && cleanText.utf8.count <= 480 {
                 group.addTask {
-                    let result = await self.translateWithMyMemory(
-                        text: cleanText,
-                        source: resolved.source,
-                        target: resolved.target
-                    )
-                    onResult(result)
+                    await self.translateWithMyMemory(text: cleanText, source: resolved.source, target: resolved.target)
                 }
             }
-
-            if config.enableSystemDict && isSingleShortTerm {
+            if purpose != .input && config.enableSystemDict && isSingleShortTerm {
                 group.addTask {
-                    if let result = self.lookupWithSystemDictionary(text: cleanText, target: resolved.target) {
-                        onResult(result)
+                    self.lookupWithSystemDictionary(text: cleanText, target: resolved.target)
+                }
+            }
+            var first: TranslationResult?
+            for await result in group {
+                guard !Task.isCancelled, let result else { continue }
+                if result.hasUsableText {
+                    if first == nil { first = result }
+                    // 快速翻译优先使用整句译文；词典释义可兜底，但不能写回输入框。
+                    if purpose != .comparison && result.engine != .systemDict && result.engine != .youdao {
+                        group.cancelAll()
+                        return result
                     }
                 }
+                onResult(result)
             }
+            return first
         }
+
+        guard config.aiFallbackOnly, firstResult == nil else { return firstResult }
+        for provider in providers where provider.requiresApiKey {
+            guard !Task.isCancelled else { return nil }
+            let result = await translateWithOpenAICompatible(text: cleanText, target: resolved.target, provider: provider)
+            guard !Task.isCancelled else { return nil }
+            onResult(result)
+            if result.hasUsableText { return result }
+        }
+        return nil
     }
 
     // MARK: - Engine 1: OpenAI-Compatible Multi-Provider AI (Groq, DeepSeek, SiliconFlow, Qwen, GLM, Kimi, OpenRouter, Ollama...)
@@ -575,6 +581,7 @@ public final class TranslationService: @unchecked Sendable {
 
         do {
             request.httpBody = try JSONSerialization.data(withJSONObject: body)
+            try Task.checkCancellation()
             let (data, response) = try await session.data(for: request)
             let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
 
@@ -695,7 +702,11 @@ public final class TranslationService: @unchecked Sendable {
         do {
             var req = URLRequest(url: fallback.url!)
             req.setValue("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7)", forHTTPHeaderField: "User-Agent")
-            let (data, _) = try await session.data(for: req)
+            try Task.checkCancellation()
+            let (data, response) = try await session.data(for: req)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                throw URLError(.badServerResponse)
+            }
             let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
             if let parsed = Self.parseGoogleSingleResponse(data) {
                 return TranslationResult(
@@ -737,7 +748,11 @@ public final class TranslationService: @unchecked Sendable {
         ]
 
         do {
-            let (data, _) = try await session.data(from: components.url!)
+            try Task.checkCancellation()
+            let (data, response) = try await session.data(from: components.url!)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                throw URLError(.badServerResponse)
+            }
             let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
             if let parsed = Self.parseYoudaoSuggestResponse(data) {
                 return TranslationResult(
@@ -784,7 +799,11 @@ public final class TranslationService: @unchecked Sendable {
         ]
 
         do {
-            let (data, _) = try await session.data(from: components.url!)
+            try Task.checkCancellation()
+            let (data, response) = try await session.data(from: components.url!)
+            guard let http = response as? HTTPURLResponse, (200...299).contains(http.statusCode) else {
+                throw URLError(.badServerResponse)
+            }
             let elapsed = (CFAbsoluteTimeGetCurrent() - start) * 1000.0
             if let translated = Self.parseMyMemoryResponse(data) {
                 return TranslationResult(
@@ -841,11 +860,12 @@ public final class TranslationService: @unchecked Sendable {
 
     static func parseGoogleDictChromeResponse(_ data: Data) -> (translated: String, detectedLang: String?)? {
         guard let obj = try? JSONSerialization.jsonObject(with: data) else { return nil }
-        if let outer = obj as? [[Any]], let first = outer.first, let translated = first.first as? String {
+        if let outer = obj as? [[Any]], let first = outer.first, let translated = first.first as? String,
+           !translated.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             let lang = first.count > 1 ? first[1] as? String : nil
             return (translated, lang)
         }
-        if let strings = obj as? [String], let first = strings.first, !first.isEmpty {
+        if let strings = obj as? [String], let first = strings.first, !first.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
             return (first, nil)
         }
         return nil
@@ -862,7 +882,7 @@ public final class TranslationService: @unchecked Sendable {
                 combined += piece
             }
         }
-        guard !combined.isEmpty else { return nil }
+        guard !combined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
         let lang = root.count > 2 ? root[2] as? String : nil
         return (combined, lang)
     }
@@ -874,8 +894,10 @@ public final class TranslationService: @unchecked Sendable {
               !entries.isEmpty else {
             return nil
         }
+        if let result = root["result"] as? [String: Any], let code = result["code"],
+           String(describing: code) != "200" { return nil }
         let firstExplain = (entries[0]["explain"] as? String) ?? ""
-        guard !firstExplain.isEmpty else { return nil }
+        guard !firstExplain.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
 
         var extras: [String] = []
         for item in entries.dropFirst().prefix(3) {
@@ -892,6 +914,7 @@ public final class TranslationService: @unchecked Sendable {
               let translated = responseData["translatedText"] as? String else {
             return nil
         }
+        if let status = root["responseStatus"], String(describing: status) != "200" { return nil }
         let trimmed = translated.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty, !trimmed.uppercased().hasPrefix("MYMEMORY WARNING") else {
             return nil

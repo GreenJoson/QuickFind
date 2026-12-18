@@ -23,3 +23,15 @@ xcuserdata/
 # Local environment / secrets
 .env
 .env.*
+/release-kit/
+/.local/
+/*.local.*
+/*.plist
+*.p12
+*.p8
+*.mobileprovision
+*.provisionprofile
+*.keychain-db
+*.log
+index_v2.bin
+index_v2.delta

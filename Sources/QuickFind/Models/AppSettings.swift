@@ -305,6 +305,11 @@ public final class AppSettings: ObservableObject {
         static let deepseekBaseURL = "qf.tr.deepseekBaseURL"
         static let deepseekModel = "qf.tr.deepseekModel"
         static let aiProvidersJSON = "qf.tr.aiProvidersJSON"
+        static let inputHotkey = "qf.tr.inputHotkey"
+        // 沿用旧版存储键，升级后保留开关状态。
+        static let repeatedSpaceTranslation = "qf.tr.tripleSpace"
+        static let webSelection = "qf.tr.webSelection"
+        static let aiFallbackOnly = "qf.tr.aiFallbackOnly"
         static let enableGoogle = "qf.tr.enableGoogle"
         static let enableYoudao = "qf.tr.enableYoudao"
         static let enableMyMemory = "qf.tr.enableMyMemory"
@@ -404,17 +409,15 @@ public final class AppSettings: ObservableObject {
         didSet { defaults.set(includeHiddenFiles, forKey: Keys.includeHiddenFiles) }
     }
 
-    @Published public var hotkeyPresetId: String {
+    @Published public private(set) var hotkeyPresetId: String {
         didSet {
             defaults.set(hotkeyPresetId, forKey: Keys.hotkeyPresetId)
-            onHotkeyChanged?(currentHotkey)
         }
     }
 
-    @Published public var translateHotkeyPresetId: String {
+    @Published public private(set) var translateHotkeyPresetId: String {
         didSet {
             defaults.set(translateHotkeyPresetId, forKey: Keys.translateHotkeyPresetId)
-            onTranslateHotkeyChanged?(currentTranslateHotkey)
         }
     }
 
@@ -484,6 +487,38 @@ public final class AppSettings: ObservableObject {
         }
     }
 
+    static let spaceTapInterval: TimeInterval = 0.45
+    static let minimumSpaceTaps = 4
+    @Published var repeatedSpaceTranslation: Bool {
+        didSet {
+            defaults.set(repeatedSpaceTranslation, forKey: Keys.repeatedSpaceTranslation)
+            onRepeatedSpaceChanged?(repeatedSpaceTranslation)
+        }
+    }
+    var onRepeatedSpaceChanged: ((Bool) -> Void)?
+
+    @Published var webSelection: Bool {
+        didSet {
+            defaults.set(webSelection, forKey: Keys.webSelection)
+            onWebSelectionChanged?(webSelection)
+        }
+    }
+    var onWebSelectionChanged: ((Bool) -> Void)?
+
+    @Published private(set) var inputHotkeyID: String {
+        didSet { defaults.set(inputHotkeyID, forKey: Keys.inputHotkey) }
+    }
+
+    var currentInputHotkey: HotkeyPreset {
+        HotkeyPreset.custom(id: inputHotkeyID)
+            ?? HotkeyAction.inputTranslation.presets.first { $0.id == inputHotkeyID }
+            ?? .optionReturn
+    }
+
+    @Published public var aiFallbackOnly: Bool {
+        didSet { defaults.set(aiFallbackOnly, forKey: Keys.aiFallbackOnly) }
+    }
+
     @Published public var enableGoogle: Bool {
         didSet { defaults.set(enableGoogle, forKey: Keys.enableGoogle) }
     }
@@ -510,24 +545,21 @@ public final class AppSettings: ObservableObject {
         didSet { defaults.set(sidebarCollapsed, forKey: Keys.sidebarCollapsed) }
     }
 
-    @Published public var regionCaptureHotkeyPresetId: String {
+    @Published public private(set) var regionCaptureHotkeyPresetId: String {
         didSet {
             defaults.set(regionCaptureHotkeyPresetId, forKey: Keys.regionCaptureHotkeyPresetId)
-            onRegionCaptureHotkeyChanged?(currentRegionCaptureHotkey)
         }
     }
 
-    @Published public var fullCaptureHotkeyPresetId: String {
+    @Published public private(set) var fullCaptureHotkeyPresetId: String {
         didSet {
             defaults.set(fullCaptureHotkeyPresetId, forKey: Keys.fullCaptureHotkeyPresetId)
-            onFullCaptureHotkeyChanged?(currentFullCaptureHotkey)
         }
     }
 
-    @Published public var screenRecordHotkeyPresetId: String {
+    @Published public private(set) var screenRecordHotkeyPresetId: String {
         didSet {
             defaults.set(screenRecordHotkeyPresetId, forKey: Keys.screenRecordHotkeyPresetId)
-            onScreenRecordHotkeyChanged?(currentScreenRecordHotkey)
         }
     }
 
@@ -619,32 +651,54 @@ public final class AppSettings: ObservableObject {
 
     @Published public var hotkeyRegistrationOK: Bool = true
 
-    public var onHotkeyChanged: ((HotkeyPreset) -> Void)?
-    public var onTranslateHotkeyChanged: ((HotkeyPreset) -> Void)?
-    public var onRegionCaptureHotkeyChanged: ((HotkeyPreset) -> Void)?
-    public var onFullCaptureHotkeyChanged: ((HotkeyPreset) -> Void)?
-    public var onScreenRecordHotkeyChanged: ((HotkeyPreset) -> Void)?
+    @Published var unavailableHotkeys: Set<HotkeyAction> = []
+    var registerHotkey: ((HotkeyAction, HotkeyPreset) -> Bool)?
+    var onHotkeyChanged: (() -> Void)?
+    var onShortcutRecordingChanged: (((HotkeyPreset) -> Void)?) -> Void = { _ in }
+
+    func applyHotkey(_ preset: HotkeyPreset, to action: HotkeyAction) -> String? {
+        if let conflict = HotkeyAction.allCases.first(where: {
+            $0 != action && $0.current(in: self).matches(preset)
+        }) {
+            return "该组合已用于「\(conflict.title)」或其备用快捷键，请换一个。"
+        }
+        guard registerHotkey?(action, preset) == true else {
+            return "无法注册「\(preset.label)」，可能已被系统或其他应用占用。原设置已保留。"
+        }
+        unavailableHotkeys.remove(action)
+        switch action {
+        case .search: hotkeyPresetId = preset.id
+        case .translate: translateHotkeyPresetId = preset.id
+        case .region: regionCaptureHotkeyPresetId = preset.id
+        case .full: fullCaptureHotkeyPresetId = preset.id
+        case .record: screenRecordHotkeyPresetId = preset.id
+        case .inputTranslation: inputHotkeyID = preset.id
+        }
+        onHotkeyChanged?()
+        return nil
+    }
+
     public var onAutoReindexIntervalChanged: ((Int) -> Void)?
     public var onDockVisibilityModeChanged: ((DockVisibilityMode) -> Void)?
 
     public var currentHotkey: HotkeyPreset {
-        HotkeyPreset.allPresets.first { $0.id == hotkeyPresetId } ?? .doubleLeftCommand
+        HotkeyPreset.custom(id: hotkeyPresetId) ?? HotkeyPreset.allPresets.first { $0.id == hotkeyPresetId } ?? .doubleLeftCommand
     }
 
     public var currentTranslateHotkey: HotkeyPreset {
-        HotkeyPreset.allTranslatePresets.first { $0.id == translateHotkeyPresetId } ?? .optionT
+        HotkeyPreset.custom(id: translateHotkeyPresetId) ?? HotkeyPreset.allTranslatePresets.first { $0.id == translateHotkeyPresetId } ?? .optionT
     }
 
     public var currentRegionCaptureHotkey: HotkeyPreset {
-        HotkeyPreset.allRegionCapturePresets.first { $0.id == regionCaptureHotkeyPresetId } ?? .optionA
+        HotkeyPreset.custom(id: regionCaptureHotkeyPresetId) ?? HotkeyPreset.allRegionCapturePresets.first { $0.id == regionCaptureHotkeyPresetId } ?? .optionA
     }
 
     public var currentFullCaptureHotkey: HotkeyPreset {
-        HotkeyPreset.allFullCapturePresets.first { $0.id == fullCaptureHotkeyPresetId } ?? .optionShiftA
+        HotkeyPreset.custom(id: fullCaptureHotkeyPresetId) ?? HotkeyPreset.allFullCapturePresets.first { $0.id == fullCaptureHotkeyPresetId } ?? .optionShiftA
     }
 
     public var currentScreenRecordHotkey: HotkeyPreset {
-        HotkeyPreset.allScreenRecordPresets.first { $0.id == screenRecordHotkeyPresetId } ?? .optionR
+        HotkeyPreset.custom(id: screenRecordHotkeyPresetId) ?? HotkeyPreset.allScreenRecordPresets.first { $0.id == screenRecordHotkeyPresetId } ?? .optionR
     }
 
     public var launchAtLoginEnabled: Bool {
@@ -689,7 +743,7 @@ public final class AppSettings: ObservableObject {
         if defaults.object(forKey: Keys.autoReindexMinutes) != nil {
             self.autoReindexMinutes = defaults.integer(forKey: Keys.autoReindexMinutes)
         } else {
-            self.autoReindexMinutes = 30
+            self.autoReindexMinutes = IndexConfig.defaultReindexMinutes
         }
 
         let initEnableDeepSeek = defaults.object(forKey: Keys.enableDeepSeek) as? Bool ?? true
@@ -711,6 +765,10 @@ public final class AppSettings: ObservableObject {
         self.deepseekBaseURL = initDeepSeekBaseURL
         self.deepseekModel = initDeepSeekModel
         self.aiProviders = migrationResult.providers
+        self.repeatedSpaceTranslation = defaults.bool(forKey: Keys.repeatedSpaceTranslation)
+        self.webSelection = defaults.bool(forKey: Keys.webSelection)
+        self.inputHotkeyID = defaults.string(forKey: Keys.inputHotkey) ?? HotkeyPreset.optionReturn.id
+        self.aiFallbackOnly = defaults.bool(forKey: Keys.aiFallbackOnly)
         self.enableGoogle = defaults.object(forKey: Keys.enableGoogle) as? Bool ?? true
         self.enableYoudao = defaults.object(forKey: Keys.enableYoudao) as? Bool ?? true
         self.enableMyMemory = defaults.object(forKey: Keys.enableMyMemory) as? Bool ?? true
@@ -842,6 +900,7 @@ public final class AppSettings: ObservableObject {
             deepseekBaseURL: deepseekBaseURL,
             deepseekModel: deepseekModel,
             aiProviders: aiProviders,
+            aiFallbackOnly: aiFallbackOnly,
             enableGoogle: enableGoogle,
             enableYoudao: enableYoudao,
             enableMyMemory: enableMyMemory,
@@ -878,6 +937,7 @@ public final class AppSettings: ObservableObject {
 }
 
 public struct IndexConfig: Sendable, Equatable {
+    public static let defaultReindexMinutes = 360
     public let roots: [String]
     public let excludedNames: Set<String>
     public let excludedSubpaths: [String]

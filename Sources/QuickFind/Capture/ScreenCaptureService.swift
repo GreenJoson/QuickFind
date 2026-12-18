@@ -68,7 +68,7 @@ public enum ScreenCaptureService {
             throw ScreenCaptureError.permissionDenied
         }
 
-        guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) ?? content.displays.first else {
+        guard let scDisplay = content.displays.first(where: { $0.displayID == displayID }) else {
             throw ScreenCaptureError.displayNotFound
         }
 
@@ -93,6 +93,12 @@ public enum ScreenCaptureService {
     /// Captures a freeze-frame snapshot of every connected display BEFORE any selection overlay appears,
     /// so open dropdown menus, hover tooltips, and animations stay frozen for pixel-accurate cropping!
     public static func captureAllDisplayFreezeFrames(excludingWindowNumbers: [Int] = []) async throws -> [CGDirectDisplayID: CGImage] {
+        // 先取鼠标所在屏幕，减少临时菜单和悬浮提示消失的机会。
+        let mouse = NSEvent.mouseLocation
+        var screens = NSScreen.screens
+        if let index = screens.firstIndex(where: { NSMouseInRect(mouse, $0.frame, false) }) {
+            screens.swapAt(0, index)
+        }
         let content: SCShareableContent
         do {
             content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
@@ -105,10 +111,10 @@ public enum ScreenCaptureService {
         let excludedWindows = content.windows.filter { excludedSet.contains(Int($0.windowID)) }
 
         var frames: [CGDirectDisplayID: CGImage] = [:]
-        for screen in NSScreen.screens {
+        for screen in screens {
             guard let dID = displayID(for: screen),
                   let scDisplay = content.displays.first(where: { $0.displayID == dID }) else {
-                continue
+                throw ScreenCaptureError.displayNotFound
             }
             let filter = SCContentFilter(display: scDisplay, excludingWindows: excludedWindows)
             let scale = screen.backingScaleFactor
@@ -118,12 +124,14 @@ public enum ScreenCaptureService {
             config.scalesToFit = false
             config.showsCursor = false
 
-            if let img = try? await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config) {
-                frames[dID] = img
+            do {
+                frames[dID] = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            } catch {
+                throw ScreenCaptureError.captureFailed(error.localizedDescription)
             }
         }
 
-        if frames.isEmpty {
+        if frames.isEmpty || Set(screens) != Set(NSScreen.screens) {
             throw ScreenCaptureError.displayNotFound
         }
         return frames
@@ -151,7 +159,7 @@ public enum ScreenCaptureService {
         return freezeImage.cropping(to: pixelRect)
     }
 
-    /// Captures a specific region directly on demand (fallback when no freeze frame is available).
+    /// 直接截取当前画面。定格选区只允许使用 cropFreezeFrame。
     public static func captureRegion(_ region: SelectedScreenRegion, excludingWindowNumbers: [Int] = []) async throws -> CGImage {
         let content: SCShareableContent
         do {
@@ -198,6 +206,8 @@ public final class RegionSelectionOverlayController {
     private var overlayWindows: [SelectionOverlayWindow] = []
     private var completion: ((SelectedScreenRegion?) -> Void)?
     private var escMonitor: Any?
+    private var globalEscMonitor: Any?
+    private var screenObserver: NSObjectProtocol?
 
     public init() {}
 
@@ -209,8 +219,11 @@ public final class RegionSelectionOverlayController {
         cleanup()
         self.completion = completion
 
-        NSCursor.crosshair.push()
-        NSApp.activate(ignoringOtherApps: true)
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.finish(with: nil) }
+        }
 
         for screen in NSScreen.screens {
             let dID = ScreenCaptureService.displayID(for: screen)
@@ -250,10 +263,18 @@ public final class RegionSelectionOverlayController {
             }
 
             overlayWindows.append(win)
-            win.makeKeyAndOrderFront(nil)
             win.orderFrontRegardless()
         }
 
+        let mouse = NSEvent.mouseLocation
+        let activeWindow = overlayWindows.first { NSMouseInRect(mouse, $0.frame, false) } ?? overlayWindows.first
+        activeWindow?.makeKeyAndOrderFront(nil)
+        // 非激活面板在首次点击前可能收不到键盘事件。仅在已有权限时补充 Esc 监听。
+        if CGPreflightListenEventAccess() || AXIsProcessTrusted() {
+            globalEscMonitor = NSEvent.addGlobalMonitorForEvents(matching: .keyDown) { [weak self] event in
+                if event.keyCode == 53 { self?.finish(with: nil) }
+            }
+        }
         escMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] event in
             if event.keyCode == 53 { // Escape
                 self?.finish(with: nil)
@@ -264,11 +285,11 @@ public final class RegionSelectionOverlayController {
     }
 
     private func finish(with region: SelectedScreenRegion?) {
-        let cb = completion
+        guard let cb = completion else { return }
         completion = nil
         cleanup()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.05) {
-            cb?(region)
+            cb(region)
         }
     }
 
@@ -277,15 +298,22 @@ public final class RegionSelectionOverlayController {
             NSEvent.removeMonitor(mon)
             escMonitor = nil
         }
+        if let globalEscMonitor {
+            NSEvent.removeMonitor(globalEscMonitor)
+            self.globalEscMonitor = nil
+        }
         for win in overlayWindows {
             win.orderOut(nil)
         }
         overlayWindows.removeAll()
-        NSCursor.pop()
+        if let screenObserver {
+            NotificationCenter.default.removeObserver(screenObserver)
+            self.screenObserver = nil
+        }
     }
 }
 
-private final class SelectionOverlayWindow: NSWindow {
+private final class SelectionOverlayWindow: NSPanel {
     init(
         screen: NSScreen,
         hint: String,
@@ -295,13 +323,16 @@ private final class SelectionOverlayWindow: NSWindow {
     ) {
         super.init(
             contentRect: screen.frame,
-            styleMask: [.borderless],
+            styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
         self.setFrame(screen.frame, display: true)
-        self.level = .screenSaver
-        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary]
+        // 仅在框选期间置顶，不激活应用或跳回主窗口所在的桌面。
+        self.level = NSWindow.Level(rawValue: Int(CGWindowLevelForKey(.maximumWindow)))
+        self.hidesOnDeactivate = false
+        self.worksWhenModal = true
+        self.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
         self.backgroundColor = .clear
         self.isOpaque = (freezeImage != nil)
         self.hasShadow = false
@@ -321,7 +352,7 @@ private final class SelectionOverlayWindow: NSWindow {
     }
 
     override var canBecomeKey: Bool { true }
-    override var canBecomeMain: Bool { true }
+    override var canBecomeMain: Bool { false }
 }
 
 private final class SelectionOverlayView: NSView {

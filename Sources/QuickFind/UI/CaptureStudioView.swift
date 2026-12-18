@@ -5,6 +5,9 @@ struct CaptureStudioView: View {
     @ObservedObject var viewModel: CaptureViewModel
     @ObservedObject private var settings = AppSettings.shared
 
+    @State private var confirmClearClipboard = false
+    @State private var clipboardVersion = 0
+    @State private var confirmClearHistory = false
     @State private var showWatermarkPopover: Bool = false
     @State private var customColor: Color = .red
 
@@ -31,7 +34,7 @@ struct CaptureStudioView: View {
 
             HStack(spacing: 0) {
                 canvasWorkspace
-                if viewModel.history.count > 1 {
+                if !viewModel.history.isEmpty {
                     Divider().opacity(0.5)
                     historyRail
                 }
@@ -39,6 +42,12 @@ struct CaptureStudioView: View {
 
             Divider().opacity(0.6)
             bottomExportBar
+        }
+        .alert("清空最近截图？", isPresented: $confirmClearHistory) {
+            Button("取消", role: .cancel) {}
+            Button("清空全部", role: .destructive) { viewModel.clearHistory() }
+        } message: {
+            Text("将移除全部截图和未保存的标注。已保存的图片文件不受影响。")
         }
     }
 
@@ -151,6 +160,7 @@ struct CaptureStudioView: View {
                     .controlSize(.small)
                     .disabled(viewModel.annotations.isEmpty)
                     .help("清空全部标注")
+                    .accessibilityLabel("清空全部标注")
                 }
             }
 
@@ -593,9 +603,32 @@ struct CaptureStudioView: View {
                         )
                     }
                     .buttonStyle(.plain)
+                    .overlay(alignment: .topTrailing) {
+                        Button {
+                            viewModel.removeHistoryItem(id: item.id)
+                        } label: {
+                            Image(systemName: "xmark.circle.fill")
+                                .symbolRenderingMode(.palette)
+                                .foregroundStyle(.white, .black.opacity(0.65))
+                                .font(.system(size: 15))
+                                .padding(7)
+                        }
+                        .buttonStyle(.plain)
+                        .help("从最近截图移除")
+                        .accessibilityLabel("移除此截图")
+                    }
                 }
             }
             .padding(8)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) {
+            VStack(spacing: 8) {
+                Divider()
+                Button("清空最近截图") { confirmClearHistory = true }
+                    .controlSize(.small)
+                    .padding(.bottom, 8)
+            }
+            .background(.regularMaterial)
         }
         .frame(width: 134)
     }
@@ -694,10 +727,27 @@ struct CaptureStudioView: View {
                 Spacer()
 
                 Button {
+                    clipboardVersion = NSPasteboard.general.changeCount
+                    confirmClearClipboard = true
+                } label: {
+                    exportActionLabel("清空剪贴板", icon: "clipboard")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("清空系统剪贴板，不影响最近截图")
+                .alert("清空系统剪贴板？", isPresented: $confirmClearClipboard) {
+                    Button("取消", role: .cancel) {}
+                    Button("清空剪贴板", role: .destructive) {
+                        viewModel.clearClipboard(ifUnchanged: clipboardVersion)
+                    }
+                } message: {
+                    Text("将清除当前复制的内容，包括其他应用复制的文字或图片。最近截图和已保存的文件不受影响。")
+                }
+
+                Button {
                     viewModel.copyRenderedToClipboard()
                 } label: {
-                    Label("复制到剪贴板", systemImage: "doc.on.doc")
-                        .font(.system(size: 12, weight: .medium))
+                    exportActionLabel("复制到剪贴板", icon: "doc.on.doc")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -707,8 +757,7 @@ struct CaptureStudioView: View {
                 Button {
                     viewModel.saveAs()
                 } label: {
-                    Label("另存为…", systemImage: "square.and.arrow.down.on.square")
-                        .font(.system(size: 12))
+                    exportActionLabel("另存为…", icon: "square.and.arrow.down.on.square")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -718,8 +767,7 @@ struct CaptureStudioView: View {
                 Button {
                     viewModel.saveToDefaultFolder()
                 } label: {
-                    Label("保存 (\(viewModel.exportFormat.displayName))", systemImage: "square.and.arrow.down")
-                        .font(.system(size: 12, weight: .semibold))
+                    exportActionLabel("保存 (\(viewModel.exportFormat.displayName))", icon: "square.and.arrow.down")
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.small)
@@ -729,6 +777,18 @@ struct CaptureStudioView: View {
         }
         .padding(.horizontal, 14)
         .padding(.vertical, 9)
+    }
+
+    private func exportActionLabel(_ title: String, icon: String) -> some View {
+        HStack(spacing: 5) {
+            Image(systemName: icon)
+                .frame(width: 14, height: 16)
+            Text(title).lineLimit(1)
+        }
+        .font(.system(size: 12, weight: .medium))
+        .frame(width: 98, height: 18)
+        .accessibilityElement(children: .combine)
+        .accessibilityLabel(title)
     }
 
     @ViewBuilder

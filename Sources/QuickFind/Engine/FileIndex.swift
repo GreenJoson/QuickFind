@@ -1,31 +1,36 @@
 import Darwin
 import Foundation
 
+private final class IndexCancellation: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+    func cancel() { lock.withLock { cancelled = true } }
+    var isCancelled: Bool { lock.withLock { cancelled } }
+}
+
 private final class ScanAccumulator: @unchecked Sendable {
     private let lock = NSLock()
     private var items: [FileEntry]
+    private var published = 0
     private var lastPublishTime: CFAbsoluteTime = 0
 
-    init(initial: [FileEntry]) {
-        self.items = initial
-        self.items.reserveCapacity(120_000)
-    }
+    init(initial: [FileEntry]) { items = initial }
 
-    func append(_ batch: [FileEntry]) {
-        lock.lock()
-        items.append(contentsOf: batch)
-        lock.unlock()
-    }
-
-    func snapshotIfDue(force: Bool, minInterval: CFAbsoluteTime = 2.0) -> [FileEntry]? {
-        let now = CFAbsoluteTimeGetCurrent()
-        lock.lock()
-        defer { lock.unlock() }
-        if !force && (now - lastPublishTime) < minInterval {
-            return nil
+    func append(_ batch: [FileEntry], publish: Bool) -> [FileEntry] {
+        lock.withLock {
+            items.append(contentsOf: batch)
+            guard publish, batch.isEmpty || CFAbsoluteTimeGetCurrent() - lastPublishTime >= 2 else { return [] }
+            lastPublishTime = CFAbsoluteTimeGetCurrent()
+            defer { published = items.count }
+            return Array(items[published...])
         }
-        lastPublishTime = now
-        return items
+    }
+
+    func take() -> [FileEntry] {
+        lock.withLock {
+            defer { items = [] }
+            return items
+        }
     }
 }
 
@@ -88,7 +93,9 @@ public final class FileIndex: @unchecked Sendable {
     private var watcher: FSEventsWatcher?
     private var reindexTimer: DispatchSourceTimer?
     private var scanGeneration: UInt64 = 0
-    private var searchGeneration: UInt64 = 0
+    private var scanToken = IndexCancellation()
+    private let searchLock = NSLock()
+    private var searchToken = IndexCancellation()
     private var pendingPersistWorkItem: DispatchWorkItem?
     private var lastFullScanTriggeredAt: CFAbsoluteTime = 0
 
@@ -115,23 +122,9 @@ public final class FileIndex: @unchecked Sendable {
     private var isCheckpointComplete: Bool = false
     private var isReplayingHistory: Bool = false
     private let cacheDirectoryOverride: URL?
-
-    private struct IndexCheckpointMeta: Codable {
-        let lastEventId: UInt64
-        let expectedEntryCount: Int
-        let roots: [String]
-        let excludedNames: [String]
-        let excludedSubpaths: [String]
-        let includeHiddenFiles: Bool
-        let savedAt: Date
-
-        func matches(_ config: IndexConfig) -> Bool {
-            roots == config.roots
-                && Set(excludedNames) == config.excludedNames
-                && excludedSubpaths == config.excludedSubpaths
-                && includeHiddenFiles == config.includeHiddenFiles
-        }
-    }
+    private var cacheChanges = IndexCacheChanges()
+    private var recoveryPending = false
+    private var contentRevision: UInt64 = 0
 
     /// Folders that macOS TCC may pause `opendir()` on while waiting for user approval.
     /// Each scans on its own isolated thread so a TCC prompt NEVER blocks `Projects` or other folders.
@@ -162,8 +155,12 @@ public final class FileIndex: @unchecked Sendable {
         }
     }
 
-    public func start(autoReindexMinutes: Int = 30) {
-        let loaded = loadAtomicCacheFromDisk()
+    public func start(autoReindexMinutes: Int = IndexConfig.defaultReindexMinutes) {
+        var loaded = loadAtomicCacheFromDisk()
+        if loaded.loaded && loaded.meta?.matches(currentConfig) != true {
+            lock.withLock { entries = []; pathToIndex = [:] }
+            loaded = (false, 0, nil)
+        }
 
         let canResumeIncrementally: Bool
         if let meta = loaded.meta,
@@ -216,7 +213,7 @@ public final class FileIndex: @unchecked Sendable {
         }
     }
 
-    /// Permanently freezes FSEvents callbacks and flushes the single atomic snapshot + checkpoint file synchronously before exit.
+    /// 退出时先停止监听，再同步保存尚未持久化的完整状态。
     public func flushCacheSynchronously(stopWatcher: Bool = true) {
         if stopWatcher {
             watcher?.stop(permanently: true)
@@ -237,7 +234,8 @@ public final class FileIndex: @unchecked Sendable {
         let interval = DispatchTimeInterval.seconds(minutes * 60)
         timer.schedule(deadline: .now() + interval, repeating: interval, leeway: .seconds(15))
         timer.setEventHandler { [weak self] in
-            self?.rebuildIndex()
+            guard let self, !self.lock.withLock({ self.scanWorkersActive }) else { return }
+            self.rebuildIndex()
         }
         timer.resume()
         reindexTimer = timer
@@ -248,6 +246,13 @@ public final class FileIndex: @unchecked Sendable {
         lock.lock()
         shouldRebuild = forceRebuild || (config != currentConfig)
         if shouldRebuild {
+            if currentConfig != config {
+                scanToken.cancel()
+                scanGeneration &+= 1
+                contentRevision &+= 1
+                entries = []
+                pathToIndex = [:]
+            }
             currentConfig = config
             isCheckpointComplete = false
             isReplayingHistory = false
@@ -273,6 +278,10 @@ public final class FileIndex: @unchecked Sendable {
         let needsWatcherRetry = !watcherActive
         scanGeneration &+= 1
         let gen = scanGeneration
+        scanToken.cancel()
+        let token = IndexCancellation()
+        scanToken = token
+        let coldStart = entries.isEmpty
         lastFullScanTriggeredAt = CFAbsoluteTimeGetCurrent()
         isCheckpointComplete = false
         isReplayingHistory = false
@@ -296,13 +305,7 @@ public final class FileIndex: @unchecked Sendable {
             guard let self = self else { return }
             let startTime = CFAbsoluteTimeGetCurrent()
 
-            let isCancelled: @Sendable () -> Bool = { [weak self] in
-                guard let self = self else { return true }
-                self.lock.lock()
-                let cancelled = self.scanGeneration != gen
-                self.lock.unlock()
-                return cancelled
-            }
+            let isCancelled: @Sendable () -> Bool = { token.isCancelled }
 
             let exclusions = CompiledExclusions(config: activeConfig)
 
@@ -331,81 +334,22 @@ public final class FileIndex: @unchecked Sendable {
 
             let accumulator = ScanAccumulator(initial: initialEntries)
 
-            let publishProgress: @Sendable (_ force: Bool, _ markComplete: Bool, _ commitCheckpoint: Bool) -> Void = { [weak self] force, markComplete, commitCheckpoint in
-                guard let self = self, !isCancelled() else { return }
-                guard let snapshot = accumulator.snapshotIfDue(force: force) else { return }
-
+            // 热重建继续服务上一份完整索引，首次扫描只发布新增批次。
+            let absorbBatch: @Sendable ([FileEntry]) -> Void = { [weak self] batch in
+                guard let self, !isCancelled() else { return }
+                let delta = accumulator.append(batch, publish: coldStart)
+                guard !delta.isEmpty else { return }
                 self.lock.lock()
-                guard self.scanGeneration == gen else {
-                    self.lock.unlock()
-                    return
+                guard self.scanGeneration == gen else { self.lock.unlock(); return }
+                for item in delta where self.pathToIndex[item.path] == nil
+                    && !self.deletedTombstones.contains(item.path)
+                    && !self.deletedDirPrefixesDuringScan.contains(where: { item.path.hasPrefix($0) }) {
+                    self.pathToIndex[item.path] = self.entries.count
+                    self.entries.append(item)
                 }
-                let tombstones = self.deletedTombstones
-                let dirPrefixes = self.deletedDirPrefixesDuringScan
-                let liveAdds = self.liveAdditionsDuringScan
-                var mergedSnapshot: [FileEntry]
-                if tombstones.isEmpty && dirPrefixes.isEmpty {
-                    mergedSnapshot = snapshot
-                } else {
-                    let allPrefixes = Array(dirPrefixes) + tombstones.map { $0 + "/" }
-                    mergedSnapshot = snapshot.filter { item in
-                        if tombstones.contains(item.path) { return false }
-                        for p in allPrefixes where item.path.hasPrefix(p) { return false }
-                        return true
-                    }
-                }
-                if !liveAdds.isEmpty && (markComplete || commitCheckpoint) {
-                    // Merge live FSEvents additions AND updates once the scan reaches a stable milestone
-                    var indexByPath: [String: Int] = Dictionary(minimumCapacity: mergedSnapshot.count)
-                    for (idx, item) in mergedSnapshot.enumerated() {
-                        indexByPath[item.path] = idx
-                    }
-                    for (p, item) in liveAdds where !tombstones.contains(p) {
-                        if let existing = indexByPath[p] {
-                            mergedSnapshot[existing] = item
-                        } else {
-                            indexByPath[p] = mergedSnapshot.count
-                            mergedSnapshot.append(item)
-                        }
-                    }
-                }
-                self.entries = mergedSnapshot
-                if markComplete {
-                    var dict: [String: Int] = Dictionary(minimumCapacity: mergedSnapshot.count)
-                    for (idx, item) in mergedSnapshot.enumerated() {
-                        dict[item.path] = idx
-                    }
-                    self.pathToIndex = dict
-                    self.isIndexing = false
-                    self.lastIndexedAt = Date()
-                    self.lastDurationSeconds = CFAbsoluteTimeGetCurrent() - startTime
-                } else {
-                    // Never leave stale index mappings pointing to swapped entries during incremental scan
-                    self.pathToIndex.removeAll(keepingCapacity: true)
-                }
-                if commitCheckpoint {
-                    // ONLY clear live deltas & commit checkpoint once ALL scan workers (including slow TCC dirs) finish!
-                    self.liveAdditionsDuringScan.removeAll()
-                    self.deletedTombstones.removeAll()
-                    self.deletedDirPrefixesDuringScan.removeAll()
-                    self.scanWorkersActive = false
-                    if self.watcherActive {
-                        self.lastEventId = max(self.lastEventId, preScanEventId)
-                        self.isCheckpointComplete = true
-                    }
-                }
+                self.contentRevision &+= 1
                 self.lock.unlock()
-
                 self.notifyStats()
-                if commitCheckpoint || markComplete {
-                    self.scheduleSaveCacheToDisk(delay: 2.0)
-                }
-            }
-
-            let absorbBatch: @Sendable ([FileEntry]) -> Void = { batch in
-                guard !batch.isEmpty, !isCancelled() else { return }
-                accumulator.append(batch)
-                publishProgress(false, false, false)
             }
 
             // Step 2: Fixed 3-worker background pool (zero GCD thread explosion, quiet E-core CPU usage!)
@@ -439,12 +383,9 @@ public final class FileIndex: @unchecked Sendable {
 
             guard !isCancelled() else { return }
 
-            // Fast user directories (Projects, Data, etc.) are now 100% indexed!
-            let noTCC = discovery.tccDirs.isEmpty
-            publishProgress(true, noTCC, noTCC)
-
             // Step 3: Fixed 2-worker background pool for TCC-protected folders
             if !discovery.tccDirs.isEmpty {
+                if coldStart { absorbBatch([]) }
                 let tccGroup = DispatchGroup()
                 let tccLock = NSLock()
                 var nextTCCIdx = 0
@@ -466,26 +407,93 @@ public final class FileIndex: @unchecked Sendable {
                                 isCancelled: isCancelled,
                                 onBatch: absorbBatch
                             )
-                            publishProgress(false, false, false)
                         }
                     }
                 }
 
-                let waitResult = tccGroup.wait(timeout: .now() + 4.0)
-                if !isCancelled() {
-                    let allDoneNow = (waitResult == .success)
-                    publishProgress(true, true, allDoneNow)
+                // 权限弹窗可能长时间阻塞，等待期间仍能搜索已发布的内容。
+                tccGroup.notify(queue: self.scanQueue) { [weak self] in
+                    self?.finishScan(accumulator, generation: gen, started: startTime, eventID: preScanEventId)
                 }
+            } else {
+                self.finishScan(accumulator, generation: gen, started: startTime, eventID: preScanEventId)
+            }
+        }
+    }
 
-                if waitResult == .timedOut {
-                    tccGroup.notify(queue: self.scanQueue) {
-                        if !isCancelled() {
-                            publishProgress(true, true, true)
-                        }
+    private func finishScan(_ accumulator: ScanAccumulator, generation: UInt64,
+                            started: CFAbsoluteTime, eventID: UInt64) {
+        guard lock.withLock({ scanGeneration == generation }) else { return }
+        var next = accumulator.take()
+        var lookup = [String: Int](minimumCapacity: next.count)
+        for (i, item) in next.enumerated() { lookup[item.path] = i }
+
+        // 在锁外应用扫描期间的事件。构建过程中到达的变化在下一轮合并，最后一次性交换。
+        while true {
+            lock.lock()
+            guard scanGeneration == generation else { lock.unlock(); return }
+            if deletedTombstones.isEmpty && deletedDirPrefixesDuringScan.isEmpty && liveAdditionsDuringScan.isEmpty {
+                contentRevision &+= 1
+                swap(&entries, &next)
+                swap(&pathToIndex, &lookup)
+                isIndexing = false
+                scanWorkersActive = false
+                lastIndexedAt = Date()
+                lastDurationSeconds = CFAbsoluteTimeGetCurrent() - started
+                lastEventId = eventID
+                let recover = recoveryPending
+                isCheckpointComplete = watcherActive && !recover
+                cacheChanges.resetForRebuild()
+                lock.unlock()
+                notifyStats()
+                if recover {
+                    scanQueue.async { [weak self] in self?.recoverDroppedEvents() }
+                } else {
+                    scheduleSaveCacheToDisk(delay: 2)
+                }
+                return
+            }
+            let deleted = deletedTombstones
+            let directories = deletedDirPrefixesDuringScan
+            let added = liveAdditionsDuringScan
+            deletedTombstones = []
+            deletedDirPrefixesDuringScan = []
+            liveAdditionsDuringScan = [:]
+            lock.unlock()
+
+            if !directories.isEmpty {
+                next.removeAll { item in
+                    var prefix = item.path[...]
+                    while let slash = prefix.lastIndex(of: "/") {
+                        if directories.contains(String(prefix[...slash])) { return true }
+                        prefix = prefix[..<slash]
                     }
+                    return false
+                }
+                lookup.removeAll(keepingCapacity: true)
+                for (i, item) in next.enumerated() { lookup[item.path] = i }
+            }
+            for path in deleted {
+                guard let idx = lookup.removeValue(forKey: path) else { continue }
+                let tail = next.removeLast()
+                if idx < next.count {
+                    next[idx] = tail
+                    lookup[tail.path] = idx
+                }
+            }
+            for (path, item) in added {
+                if let idx = lookup[path] {
+                    next[idx] = item
+                } else {
+                    lookup[path] = next.count
+                    next.append(item)
                 }
             }
         }
+    }
+
+    public func cancelSearch() {
+        searchLock.withLock { searchToken.cancel() }
     }
 
     public func search(
@@ -494,19 +502,32 @@ public final class FileIndex: @unchecked Sendable {
         limit: Int = 250,
         completion: @escaping @Sendable (SearchOutcome) -> Void
     ) {
-        lock.lock()
-        searchGeneration &+= 1
-        let gen = searchGeneration
-        let snapshot = entries
-        lock.unlock()
-
+        let token = IndexCancellation()
+        searchLock.withLock {
+            searchToken.cancel()
+            searchToken = token
+        }
         searchQueue.async { [weak self] in
+            guard !token.isCancelled, limit > 0 else {
+                if limit <= 0 { completion(.empty) }
+                return
+            }
             let start = CFAbsoluteTimeGetCurrent()
 
             // Direct filesystem path resolution (`/private/tmp/...`, `~/...`, `file:///...`)
             // Works immediately for ANY path on disk even outside indexed roots!
-            let directResolution = DirectPathResolver.resolve(rawQuery: query, options: options, limit: limit)
+            let directResolution = DirectPathResolver.resolve(rawQuery: query, options: options, limit: limit,
+                isCancelled: { token.isCancelled })
 
+            guard !token.isCancelled else { return }
+            if let direct = directResolution, direct.matches.count == limit,
+               Set(direct.matches.map { $0.entry.path }).count == direct.matches.count {
+                completion(SearchOutcome(matches: direct.matches, totalMatches: direct.matches.count,
+                    elapsedMs: (CFAbsoluteTimeGetCurrent() - start) * 1000, noticeMessage: direct.noticeMessage))
+                return
+            }
+            guard let self else { return }
+            let snapshot = self.lock.withLock { self.entries }
             do {
                 let compiled = try CompiledQuery.compile(rawQuery: query, options: options)
                 if compiled.isEmpty && directResolution == nil {
@@ -521,7 +542,6 @@ public final class FileIndex: @unchecked Sendable {
                 let chunkLock = NSLock()
                 var chunkMatches: [[SearchMatch]] = Array(repeating: [], count: chunkCount)
                 var chunkTotals: [Int] = Array(repeating: 0, count: chunkCount)
-                var aborted = false
 
                 DispatchQueue.concurrentPerform(iterations: chunkCount) { chunkIdx in
                     let startIdx = chunkIdx * chunkSize
@@ -534,23 +554,13 @@ public final class FileIndex: @unchecked Sendable {
                     var localTotal = 0
 
                     for i in startIdx..<endIdx {
-                        if (i &- startIdx) & 0x1FFF == 0, let self = self {
-                            self.lock.lock()
-                            let stale = self.searchGeneration != gen
-                            self.lock.unlock()
-                            if stale {
-                                chunkLock.lock()
-                                aborted = true
-                                chunkLock.unlock()
-                                return
-                            }
-                        }
+                        if (i &- startIdx) & 0x7FF == 0 && token.isCancelled { return }
 
                         let entry = snapshot[i]
-                        if let (score, ranges) = compiled.match(entry: entry, options: options) {
+                        if let (score, _) = compiled.match(entry: entry, options: options, highlightsEnabled: false) {
                             localTotal += 1
                             if localTop.count < limit * 2 || score >= localMinScore {
-                                localTop.append(SearchMatch(entry: entry, score: score, highlightRanges: ranges))
+                                localTop.append(SearchMatch(entry: entry, score: score))
                                 if localTop.count >= limit * 4 {
                                     localTop.sort { lhs, rhs in
                                         if lhs.score != rhs.score { return lhs.score > rhs.score }
@@ -569,7 +579,7 @@ public final class FileIndex: @unchecked Sendable {
                     chunkLock.unlock()
                 }
 
-                if aborted { return }
+                if token.isCancelled { return }
 
                 var totalMatches = chunkTotals.reduce(0, +)
                 var topMatches: [SearchMatch] = []
@@ -606,6 +616,7 @@ public final class FileIndex: @unchecked Sendable {
 
                 if verifiedMatches.count < limit {
                     for match in topMatches {
+                        if token.isCancelled { return }
                         if seenPaths.contains(match.entry.path) { continue }
                         var st = stat()
                         if stat(match.entry.path, &st) == 0 || lstat(match.entry.path, &st) == 0 {
@@ -614,7 +625,6 @@ public final class FileIndex: @unchecked Sendable {
                             let hydrated = FileEntry(
                                 path: match.entry.path,
                                 name: match.entry.name,
-                                parentPath: match.entry.parentPath,
                                 isDirectory: isDir,
                                 size: isDir ? 0 : Int64(st.st_size),
                                 modifiedAt: TimeInterval(st.st_mtimespec.tv_sec)
@@ -622,20 +632,21 @@ public final class FileIndex: @unchecked Sendable {
                             verifiedMatches.append(SearchMatch(
                                 entry: hydrated,
                                 score: match.score,
-                                highlightRanges: match.highlightRanges
+                                highlightRanges: compiled.match(entry: match.entry, options: options)?.1 ?? []
                             ))
                             if verifiedMatches.count >= limit {
                                 break
                             }
-                        } else {
+                        } else if errno == ENOENT || errno == ENOTDIR {
                             stalePaths.append(match.entry.path)
                             totalMatches = max(0, totalMatches - 1)
                         }
                     }
                 }
 
+                guard !token.isCancelled else { return }
                 if !stalePaths.isEmpty {
-                    self?.pruneMissingPaths(stalePaths)
+                    self.pruneMissingPaths(stalePaths)
                 }
 
                 let combinedTotal = max(verifiedMatches.count, totalMatches + (directResolution?.matches.count ?? 0))
@@ -691,22 +702,37 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     public func removePathsImmediately(_ paths: [String]) {
-        guard !paths.isEmpty else { return }
-        lock.lock()
-        for p in paths {
-            let prefix = p + "/"
-            deletedTombstones.insert(p)
-            liveAdditionsDuringScan.removeValue(forKey: p)
-            let staleDescendants = liveAdditionsDuringScan.keys.filter { $0.hasPrefix(prefix) }
-            for k in staleDescendants {
-                liveAdditionsDuringScan.removeValue(forKey: k)
-            }
-            if scanWorkersActive {
-                deletedDirPrefixesDuringScan.insert(prefix)
+        pruneMissingPaths(paths)
+    }
+
+    // 调用前后均持有 lock。扫描数组时放开锁，让查询仍能拿到完整快照。
+    private func descendantsLocked(of paths: Set<String>) -> [String] {
+        guard !paths.isEmpty else { return [] }
+        while true {
+            let revision = contentRevision
+            let snapshot = entries
+            lock.unlock()
+            let children = Self.collectDescendants(in: snapshot, of: paths)
+            lock.lock()
+            if revision == contentRevision { return children }
+        }
+    }
+
+    private static func collectDescendants(in snapshot: [FileEntry], of paths: Set<String>) -> [String] {
+        let prefixes = paths.map { $0 + "/" }
+        var children: [String] = []
+        for entry in snapshot {
+            if prefixes.count <= 4 {
+                if prefixes.contains(where: { entry.path.hasPrefix($0) }) { children.append(entry.path) }
+            } else {
+                var part = entry.path[...]
+                while let slash = part.lastIndex(of: "/") {
+                    part = part[..<slash]
+                    if paths.contains(String(part)) { children.append(entry.path); break }
+                }
             }
         }
-        lock.unlock()
-        pruneMissingPaths(paths)
+        return children
     }
 
     private func pruneMissingPaths(_ paths: [String]) {
@@ -714,40 +740,20 @@ public final class FileIndex: @unchecked Sendable {
         let missingSet = Set(paths)
 
         lock.lock()
+        let directories = missingSet.filter { pathToIndex[$0].map { entries[$0].isDirectory } ?? true }
+        let children = descendantsLocked(of: directories)
         let beforeCount = entries.count
-        var dirPrefixes: [String] = []
-
-        // Fast O(1) swap-remove for known leaf files; only collect prefixes if an entry was a directory or unindexed.
         for p in missingSet {
-            if let idx = pathToIndex[p], idx < entries.count {
-                let wasDir = entries[idx].isDirectory
-                if wasDir {
-                    dirPrefixes.append(p + "/")
-                }
-                removeEntryBySwapLocked(at: idx, path: p)
-            } else {
-                dirPrefixes.append(p + "/")
+            if scanWorkersActive {
+                recordRemovalDuringScan(p, directory: directories.contains(p))
             }
+            if let idx = pathToIndex[p] { removeEntryBySwapLocked(at: idx, path: p) }
         }
-
-        if !dirPrefixes.isEmpty {
-            let countBeforeDirPrune = entries.count
-            entries.removeAll { item in
-                if missingSet.contains(item.path) { return true }
-                for prefix in dirPrefixes where item.path.hasPrefix(prefix) {
-                    return true
-                }
-                return false
-            }
-            if entries.count != countBeforeDirPrune {
-                pathToIndex.removeAll(keepingCapacity: true)
-                for (idx, item) in entries.enumerated() {
-                    pathToIndex[item.path] = idx
-                }
-            }
+        for child in children {
+            if let idx = pathToIndex[child] { removeEntryBySwapLocked(at: idx, path: child) }
         }
-
         let changed = entries.count != beforeCount
+        if changed { contentRevision &+= 1 }
         lock.unlock()
 
         if changed {
@@ -759,6 +765,7 @@ public final class FileIndex: @unchecked Sendable {
     /// O(1) swap-with-last removal while holding `lock`, avoiding O(N) array shifts and 500K-entry dictionary rebuilds!
     @inline(__always)
     private func removeEntryBySwapLocked(at idx: Int, path: String) {
+        cacheChanges.record(idx)
         pathToIndex.removeValue(forKey: path)
         let lastIdx = entries.count - 1
         if idx != lastIdx {
@@ -770,6 +777,25 @@ public final class FileIndex: @unchecked Sendable {
     }
 
     // MARK: - Incremental FSEvents Updates (O(1) per file, zero redundant tree re-scans!)
+
+    private func recoverDroppedEvents() {
+        lock.lock()
+        guard recoveryPending, !scanWorkersActive else { lock.unlock(); return }
+        recoveryPending = false
+        lock.unlock()
+        rebuildIndex()
+    }
+
+    private func recordRemovalDuringScan(_ path: String, directory: Bool) {
+        deletedTombstones.insert(path)
+        liveAdditionsDuringScan.removeValue(forKey: path)
+        guard directory else { return }
+        let prefix = path + "/"
+        deletedDirPrefixesDuringScan.insert(prefix)
+        for key in liveAdditionsDuringScan.keys.filter({ $0.hasPrefix(prefix) }) {
+            liveAdditionsDuringScan.removeValue(forKey: key)
+        }
+    }
 
     private func handleFSEvents(_ records: [FSEventRecord]) {
         let historyDoneFlag = UInt32(kFSEventStreamEventFlagHistoryDone)
@@ -785,12 +811,12 @@ public final class FileIndex: @unchecked Sendable {
 
         lock.lock()
         let config = currentConfig
-        let isCurrentlyScanning = scanWorkersActive
-        let sinceLastFullScan = CFAbsoluteTimeGetCurrent() - lastFullScanTriggeredAt
         lock.unlock()
 
         let exclusions = CompiledExclusions(config: config)
-        let rootsSet = Set(config.roots.map { ($0 as NSString).standardizingPath })
+        let rootsSet = Set((config.roots + ["/Applications", "/System/Applications"]).map {
+            ($0 as NSString).standardizingPath
+        })
 
         var maxSeenId: UInt64 = 0
         var needsFullRescan = false
@@ -822,42 +848,41 @@ public final class FileIndex: @unchecked Sendable {
                 continue
             }
 
-            let std = (rec.path as NSString).standardizingPath
-            if Self.isExcludedPath(std, exclusions: exclusions) {
-                continue
-            }
             if (rec.flags & globalDroppedFlags) != 0 {
                 needsFullRescan = true
                 continue
             }
-            if rootsSet.contains(std) { continue }
+            // macOS 仅在文件仍存在时才会把 /private/tmp 等折叠成 /tmp。
+            // 使用扫描根的拼写，确保删除、改名事件与原始键一致。
+            var std = (rec.path as NSString).standardizingPath
+            if std.hasPrefix("/private/tmp/") || std.hasPrefix("/private/var/") || std.hasPrefix("/private/etc/") {
+                let short = String(std.dropFirst("/private".count))
+                if rootsSet.contains(where: { short == $0 || short.hasPrefix($0 + "/") }) {
+                    std = short
+                }
+            }
+            if Self.isExcludedPath(std, exclusions: exclusions) { continue }
+            if rootsSet.contains(std) {
+                if (rec.flags & mustScanFlag) != 0 { needsFullRescan = true }
+                continue
+            }
             mergedFlagsByPath[std] = (mergedFlagsByPath[std] ?? 0) | rec.flags
         }
 
         if needsFullRescan {
-            // Cooldown guard: never cancel an already-running scan or thrash full rescans back-to-back!
-            let allowRescan = !isCurrentlyScanning && (sawWrapped || sawRootChanged || sinceLastFullScan >= 30.0)
             lock.lock()
+            if sawWrapped { lastEventId = 0 }
+            if sawRootChanged || sawWrapped { watcherActive = false }
             isCheckpointComplete = false
             isReplayingHistory = false
-            if sawWrapped {
-                lastEventId = 0
-            }
+            let queueRecovery = !recoveryPending
+            recoveryPending = true
+            let delay = max(0, 30 - (CFAbsoluteTimeGetCurrent() - lastFullScanTriggeredAt))
             lock.unlock()
-
-            guard allowRescan else { return }
-
-            if sawRootChanged || sawWrapped {
-                DispatchQueue.global(qos: .background).async { [weak self] in
-                    guard let self = self else { return }
-                    let started = self.watcher?.start(paths: Self.watchRootsWithApplications(config.roots)) ?? false
-                    self.lock.lock()
-                    self.watcherActive = started
-                    self.lock.unlock()
-                    self.rebuildIndex(config: config)
+            if queueRecovery {
+                scanQueue.asyncAfter(deadline: .now() + delay) { [weak self] in
+                    self?.recoverDroppedEvents()
                 }
-            } else {
-                rebuildIndex(config: config)
             }
             return
         }
@@ -873,7 +898,6 @@ public final class FileIndex: @unchecked Sendable {
             if lstat(path, &st) == 0 {
                 let isDir = (st.st_mode & S_IFMT) == S_IFDIR
                 let isSymlink = (st.st_mode & S_IFMT) == S_IFLNK
-                let parent = (path as NSString).deletingLastPathComponent
                 let name = (path as NSString).lastPathComponent
                 guard !name.isEmpty else { continue }
                 if !exclusions.includeHiddenFiles && name.hasPrefix(".") { continue }
@@ -883,7 +907,6 @@ public final class FileIndex: @unchecked Sendable {
                 let entry = FileEntry(
                     path: path,
                     name: name,
-                    parentPath: parent,
                     isDirectory: isRealDir,
                     size: isDir ? 0 : Int64(st.st_size),
                     modifiedAt: TimeInterval(st.st_mtimespec.tv_sec),
@@ -891,35 +914,35 @@ public final class FileIndex: @unchecked Sendable {
                 )
                 additionsOrUpdates.append(entry)
 
-                if isRealDir && !Self.isSkippedBundle(name) && ((flags & (renamedFlag | mustScanFlag)) != 0) {
+                if isRealDir && !Self.isSkippedBundle(name) && ((flags & (renamedFlag | mustScanFlag | UInt32(kFSEventStreamEventFlagItemCreated))) != 0) {
                     candidateSubtreeDirs.append(path)
                 }
-            } else {
+            } else if errno == ENOENT || errno == ENOTDIR {
                 removals.append(path)
             }
         }
 
-        // Targeted subtree scan ONLY for brand-new/coalesced non-excluded directories (never full-disk rebuild!)
+        // 目录移动和合并事件要补全全部子项，避免仅保留前几批。
         if !candidateSubtreeDirs.isEmpty {
             var dirsToScan: [String] = []
             lock.lock()
             for dir in candidateSubtreeDirs {
                 if pathToIndex[dir] == nil || ((mergedFlagsByPath[dir] ?? 0) & mustScanFlag) != 0 {
                     dirsToScan.append(dir)
-                    if dirsToScan.count >= 4 { break }
                 }
             }
             lock.unlock()
 
-            var subCount = 0
-            for dir in dirsToScan where subCount < 2500 {
+            var scanned: [String] = []
+            for dir in dirsToScan.sorted(by: { $0.utf8.count < $1.utf8.count }) {
+                if scanned.contains(where: { dir.hasPrefix($0) }) { continue }
+                scanned.append(dir + "/")
                 Self.scanDirectoryBFS(
                     root: dir,
                     exclusions: exclusions,
-                    isCancelled: { subCount >= 2500 }
+                    isCancelled: { false }
                 ) { batch in
                     additionsOrUpdates.append(contentsOf: batch)
-                    subCount += batch.count
                 }
             }
         }
@@ -927,71 +950,46 @@ public final class FileIndex: @unchecked Sendable {
         // Apply index mutations in O(1) per file AND advance lastEventId atomically together!
         var hadMutations = false
         lock.lock()
+        guard config == currentConfig else { lock.unlock(); return }
         if !removals.isEmpty {
-            hadMutations = true
-            var removedDirPrefixes: [String] = []
-            for r in removals {
-                let prefix = r + "/"
-                liveAdditionsDuringScan.removeValue(forKey: r)
-                if !liveAdditionsDuringScan.isEmpty {
-                    let staleDescendantKeys = liveAdditionsDuringScan.keys.filter { $0.hasPrefix(prefix) }
-                    for k in staleDescendantKeys {
-                        liveAdditionsDuringScan.removeValue(forKey: k)
-                    }
-                }
-                if scanWorkersActive {
-                    deletedTombstones.insert(r)
-                    deletedDirPrefixesDuringScan.insert(prefix)
-                }
-                if let idx = pathToIndex[r], idx < entries.count {
-                    let wasDir = entries[idx].isDirectory
-                    if wasDir {
-                        removedDirPrefixes.append(prefix)
-                    }
-                    removeEntryBySwapLocked(at: idx, path: r)
-                }
+            let directories = Set(removals.filter { path in
+                pathToIndex[path].map { entries[$0].isDirectory }
+                    ?? ((mergedFlagsByPath[path] ?? 0) & UInt32(kFSEventStreamEventFlagItemIsDir) != 0)
+            })
+            let children = descendantsLocked(of: directories)
+            guard config == currentConfig else { lock.unlock(); return }
+            let previousCount = entries.count
+            for path in removals {
+                if scanWorkersActive { recordRemovalDuringScan(path, directory: directories.contains(path)) }
+                if let idx = pathToIndex[path] { removeEntryBySwapLocked(at: idx, path: path) }
             }
-
-            // Only scan `entries` linearly when an actual directory was deleted (rare), never for single-file deletions!
-            if !removedDirPrefixes.isEmpty {
-                let beforeCount = entries.count
-                entries.removeAll { item in
-                    for prefix in removedDirPrefixes where item.path.hasPrefix(prefix) {
-                        return true
-                    }
-                    return false
-                }
-                if entries.count != beforeCount {
-                    pathToIndex.removeAll(keepingCapacity: true)
-                    for (idx, item) in entries.enumerated() {
-                        pathToIndex[item.path] = idx
-                    }
-                }
+            for child in children {
+                if let idx = pathToIndex[child] { removeEntryBySwapLocked(at: idx, path: child) }
             }
-        }
-
-        if !additionsOrUpdates.isEmpty && pathToIndex.isEmpty && !entries.isEmpty {
-            var dict: [String: Int] = Dictionary(minimumCapacity: entries.count + additionsOrUpdates.count)
-            for (idx, item) in entries.enumerated() {
-                dict[item.path] = idx
-            }
-            pathToIndex = dict
+            hadMutations = entries.count != previousCount
         }
 
         for item in additionsOrUpdates {
-            hadMutations = true
             deletedTombstones.remove(item.path)
             if scanWorkersActive {
                 liveAdditionsDuringScan[item.path] = item
             }
             if let existingIdx = pathToIndex[item.path], existingIdx < entries.count {
+                let previous = entries[existingIdx]
+                if previous.size == item.size && previous.modifiedAt == item.modifiedAt
+                    && previous.isDirectory == item.isDirectory && previous.lowerAlias == item.lowerAlias
+                    && previous.path.utf8.elementsEqual(item.path.utf8) { continue }
+                cacheChanges.record(existingIdx)
                 entries[existingIdx] = item
             } else {
+                cacheChanges.record(entries.count)
                 pathToIndex[item.path] = entries.count
                 entries.append(item)
             }
+            hadMutations = true
         }
 
+        if hadMutations { contentRevision &+= 1 }
         if !scanWorkersActive && maxSeenId > lastEventId {
             lastEventId = maxSeenId
         }
@@ -1075,7 +1073,6 @@ public final class FileIndex: @unchecked Sendable {
                     results.append(FileEntry(
                         path: stdPath,
                         name: name,
-                        parentPath: dirPath,
                         isDirectory: true,
                         size: 0,
                         modifiedAt: mtime,
@@ -1102,6 +1099,7 @@ public final class FileIndex: @unchecked Sendable {
                 // Refresh entry to attach localized aliasName (cached binary stores path only)
                 entries[existingIdx] = app
             } else {
+                cacheChanges.record(entries.count)
                 pathToIndex[app.path] = entries.count
                 entries.append(app)
             }
@@ -1146,7 +1144,6 @@ public final class FileIndex: @unchecked Sendable {
                 rootEntries.append(FileEntry(
                     path: childPath,
                     name: name,
-                    parentPath: root,
                     isDirectory: isDir && !isSymlink,
                     size: 0,
                     modifiedAt: 0
@@ -1184,7 +1181,6 @@ public final class FileIndex: @unchecked Sendable {
             items.append(FileEntry(
                 path: childPath,
                 name: name,
-                parentPath: dirPath,
                 isDirectory: isDir && !isSymlink,
                 size: 0,
                 modifiedAt: 0
@@ -1237,7 +1233,6 @@ public final class FileIndex: @unchecked Sendable {
                 batch.append(FileEntry(
                     path: childPath,
                     name: name,
-                    parentPath: currentDir,
                     isDirectory: isDir && !isSymlink,
                     size: 0,
                     modifiedAt: 0
@@ -1337,8 +1332,10 @@ public final class FileIndex: @unchecked Sendable {
     private func scheduleSaveCacheToDisk(delay: TimeInterval = 30.0) {
         persistenceQueue.async { [weak self] in
             guard let self = self else { return }
+            if self.pendingPersistWorkItem != nil && delay >= 30 { return }
             self.pendingPersistWorkItem?.cancel()
             let work = DispatchWorkItem { [weak self] in
+                self?.pendingPersistWorkItem = nil
                 self?.saveCacheToDisk()
             }
             self.pendingPersistWorkItem = work
@@ -1346,127 +1343,71 @@ public final class FileIndex: @unchecked Sendable {
         }
     }
 
-    /// Writes the checkpoint metadata AND binary entries inside ONE single atomic file (`index_v2.bin`, magic `"QFI2"`)
-    /// using a single pre-sized byte buffer (zero per-entry `Data` allocations).
+    private var deltaURL: URL { cacheDirectoryURL.appendingPathComponent("index_v2.delta") }
+
+    // 串行持久化。完整快照与增量各自原子替换，旧增量不能覆盖更新的基线。
     private func saveCacheToDisk() {
         lock.lock()
-        let snapshot = entries
+        guard cacheChanges.dirty, isCheckpointComplete, watcherActive, !scanWorkersActive,
+              !isReplayingHistory, !recoveryPending, lastEventId > 0 else {
+            lock.unlock()
+            return
+        }
         let cfg = currentConfig
         let evId = lastEventId
-        let canCommitCheckpoint = isCheckpointComplete && !isReplayingHistory && !scanWorkersActive && watcherActive && evId > 0
+        let changes = cacheChanges
+        // 增量保存只拷贝变更槽，避免下一次事件写入触发整个 entries 数组的写时复制。
+        let count = entries.count
+        let snapshot = changes.baseDate == nil ? entries : []
+        var rows: [Int: IndexDelta.Row] = [:]
+        for slot in changes.slots where slot < count {
+            rows[slot] = IndexDelta.Row(entries[slot])
+        }
+        let date = Date()
+        if changes.baseDate == nil {
+            cacheChanges = IndexCacheChanges(baseDate: date)
+        } else {
+            cacheChanges.dirty = false
+        }
         lock.unlock()
 
-        var metaData = Data()
-        if canCommitCheckpoint {
-            let meta = IndexCheckpointMeta(
-                lastEventId: evId,
-                expectedEntryCount: snapshot.count,
-                roots: cfg.roots,
-                excludedNames: Array(cfg.excludedNames).sorted(),
-                excludedSubpaths: cfg.excludedSubpaths,
-                includeHiddenFiles: cfg.includeHiddenFiles,
-                savedAt: Date()
-            )
-            metaData = (try? JSONEncoder().encode(meta)) ?? Data()
-        }
-
-        var bytes: [UInt8] = []
-        bytes.reserveCapacity(12 + metaData.count + snapshot.count * 88)
-
-        @inline(__always)
-        func appendLE<T>(_ value: T) {
-            var v = value
-            withUnsafeBytes(of: &v) { raw in
-                bytes.append(contentsOf: raw)
-            }
-        }
-
-        appendLE(UInt32(0x5146_4932)) // "QFI2"
-        appendLE(UInt32(metaData.count))
-        if !metaData.isEmpty {
-            bytes.append(contentsOf: metaData)
-        }
-        appendLE(UInt32(snapshot.count))
-
-        for entry in snapshot {
-            let utf8 = entry.path.utf8
-            let len = min(utf8.count, Int(UInt16.max))
-            appendLE(UInt16(len))
-            bytes.append(entry.isDirectory ? 1 : 0)
-            appendLE(entry.size)
-            appendLE(entry.modifiedAt)
-            if len == utf8.count {
-                bytes.append(contentsOf: utf8)
+        do {
+            if let baseDate = changes.baseDate {
+                let delta = IndexDelta(baseDate: baseDate, eventID: evId, count: count, rows: rows)
+                try JSONEncoder().encode(delta).write(to: deltaURL, options: .atomic)
             } else {
-                bytes.append(contentsOf: utf8.prefix(len))
+                let meta = IndexCheckpointMeta(lastEventId: evId, expectedEntryCount: snapshot.count,
+                    roots: cfg.roots, excludedNames: cfg.excludedNames.sorted(),
+                    excludedSubpaths: cfg.excludedSubpaths, includeHiddenFiles: cfg.includeHiddenFiles,
+                    savedAt: date)
+                try IndexSnapshotCodec.writeSnapshot(to: cacheFileURL, snapshot, metadata: meta)
+                try? FileManager.default.removeItem(at: deltaURL)
             }
+        } catch {
+            lock.withLock { cacheChanges.resetForRebuild() }
+            NSLog("QuickFind 索引缓存写入失败，下一次保存将重建完整快照")
         }
+    }
 
-        try? Data(bytes).write(to: cacheFileURL, options: .atomic)
+    private static func cachedEntry(path: String, directory: Bool, size: Int64, modified: TimeInterval) -> FileEntry {
+        let name = path.utf8.lastIndex(of: 47).map {
+            String(decoding: path.utf8[path.utf8.index(after: $0)...], as: UTF8.self)
+        } ?? path
+        return FileEntry(path: path, name: name, isDirectory: directory, size: size, modifiedAt: modified,
+            aliasName: localizedAppAlias(forPath: path, name: name, isDirectory: directory))
     }
 
     private func loadAtomicCacheFromDisk() -> (loaded: Bool, count: Int, meta: IndexCheckpointMeta?) {
-        guard let data = try? Data(contentsOf: cacheFileURL), data.count >= 12 else {
-            return (false, 0, nil)
-        }
-
-        var loaded: [FileEntry] = []
-        var parsedMeta: IndexCheckpointMeta?
-        let ok: Bool = data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return false }
-            let limit = rawBuf.count
-            let magic = base.loadUnaligned(fromByteOffset: 0, as: UInt32.self)
-            guard magic == 0x5146_4932 else { return false }
-            let metaLen = Int(base.loadUnaligned(fromByteOffset: 4, as: UInt32.self))
-            guard 8 + metaLen + 4 <= limit else { return false }
-            if metaLen > 0 {
-                let metaSlice = Data(bytes: base.advanced(by: 8), count: metaLen)
-                parsedMeta = try? JSONDecoder().decode(IndexCheckpointMeta.self, from: metaSlice)
-            }
-            var offset = 8 + metaLen
-            let count = Int(base.loadUnaligned(fromByteOffset: offset, as: UInt32.self))
-            offset += 4
-            loaded.reserveCapacity(count)
-
-            for _ in 0..<count {
-                guard offset + 19 <= limit else { return false }
-                let pathLen = Int(base.loadUnaligned(fromByteOffset: offset, as: UInt16.self))
-                let flags = base.loadUnaligned(fromByteOffset: offset + 2, as: UInt8.self)
-                let size = base.loadUnaligned(fromByteOffset: offset + 3, as: Int64.self)
-                let mtime = base.loadUnaligned(fromByteOffset: offset + 11, as: TimeInterval.self)
-                offset += 19
-                guard offset + pathLen <= limit else { return false }
-
-                let pathPtr = base.advanced(by: offset).assumingMemoryBound(to: UInt8.self)
-                let path = String(decoding: UnsafeBufferPointer(start: pathPtr, count: pathLen), as: UTF8.self)
-                offset += pathLen
-
-                let nsPath = path as NSString
-                let name = nsPath.lastPathComponent
-                let parent = nsPath.deletingLastPathComponent
-                let isDir = (flags & 1) != 0
-                loaded.append(FileEntry(
-                    path: path,
-                    name: name,
-                    parentPath: parent,
-                    isDirectory: isDir,
-                    size: size,
-                    modifiedAt: mtime,
-                    aliasName: Self.localizedAppAlias(forPath: path, name: name, isDirectory: isDir)
-                ))
-            }
-            // Reject truncated or trailing-garbage cache files strictly!
-            return loaded.count == count && offset == limit
-        }
-
-        guard ok, !loaded.isEmpty else { return (false, 0, nil) }
-
+        guard let (loaded, changes, parsedMeta) = IndexSnapshotCodec.read(
+            from: cacheFileURL, deltaURL: deltaURL, makeEntry: Self.cachedEntry
+        ) else { return (false, 0, nil) }
         var lookup: [String: Int] = Dictionary(minimumCapacity: loaded.count)
         for (idx, item) in loaded.enumerated() {
             lookup[item.path] = idx
         }
 
         lock.lock()
+        cacheChanges = changes
         entries = loaded
         pathToIndex = lookup
         lock.unlock()

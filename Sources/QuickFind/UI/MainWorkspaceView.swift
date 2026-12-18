@@ -194,7 +194,7 @@ struct MainWorkspaceView: View {
 
                     quickSidebarAction(
                         title: L10n.t("局部截图"),
-                        shortcut: "⌥A",
+                        shortcut: settings.currentRegionCaptureHotkey.compactLabel,
                         icon: "crop",
                         tint: .blue
                     ) {
@@ -203,7 +203,7 @@ struct MainWorkspaceView: View {
 
                     quickSidebarAction(
                         title: L10n.t("全屏截图"),
-                        shortcut: "⌥⇧A",
+                        shortcut: settings.currentFullCaptureHotkey.compactLabel,
                         icon: "macwindow",
                         tint: .purple
                     ) {
@@ -212,7 +212,7 @@ struct MainWorkspaceView: View {
 
                     quickSidebarAction(
                         title: recorderViewModel.isRecording ? L10n.t("停止录屏") : L10n.t("桌面录屏"),
-                        shortcut: "⌥R",
+                        shortcut: settings.currentScreenRecordHotkey.compactLabel,
                         icon: recorderViewModel.isRecording ? "stop.circle.fill" : "record.circle",
                         tint: .red
                     ) {
