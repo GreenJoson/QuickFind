@@ -496,6 +496,14 @@ public final class FileIndex: @unchecked Sendable {
         searchLock.withLock { searchToken.cancel() }
     }
 
+    // 分片只保留快照下标和排序键，避免在排序中复制文件记录、反复计算字符数。
+    private struct Candidate {
+        let index: Int
+        let score: Int
+        let nameLength: Int
+        var pathLength = 0
+    }
+
     public func search(
         query: String,
         options: SearchOptions,
@@ -535,12 +543,14 @@ public final class FileIndex: @unchecked Sendable {
                     return
                 }
 
+                let literal = compiled.nameLiteral
+                let requiredPairs = literal?.requiredPairs ?? 0
                 let totalCount = snapshot.count
                 let chunkCount = max(1, min(8, totalCount / 16_384 + 1))
                 let chunkSize = (totalCount + chunkCount - 1) / chunkCount
 
                 let chunkLock = NSLock()
-                var chunkMatches: [[SearchMatch]] = Array(repeating: [], count: chunkCount)
+                var chunkMatches: [[Candidate]] = Array(repeating: [], count: chunkCount)
                 var chunkTotals: [Int] = Array(repeating: 0, count: chunkCount)
 
                 DispatchQueue.concurrentPerform(iterations: chunkCount) { chunkIdx in
@@ -548,7 +558,7 @@ public final class FileIndex: @unchecked Sendable {
                     let endIdx = min(totalCount, startIdx + chunkSize)
                     guard startIdx < endIdx else { return }
 
-                    var localTop: [SearchMatch] = []
+                    var localTop: [Candidate] = []
                     localTop.reserveCapacity(min(limit * 4, 512))
                     var localMinScore = Int.min
                     var localTotal = 0
@@ -556,15 +566,16 @@ public final class FileIndex: @unchecked Sendable {
                     for i in startIdx..<endIdx {
                         if (i &- startIdx) & 0x7FF == 0 && token.isCancelled { return }
 
+                        if snapshot[i].namePairMask & requiredPairs != requiredPairs { continue }
                         let entry = snapshot[i]
-                        if let (score, _) = compiled.match(entry: entry, options: options, highlightsEnabled: false) {
+                        if let score = compiled.searchScore(entry: entry, options: options, literal: literal) {
                             localTotal += 1
                             if localTop.count < limit * 2 || score >= localMinScore {
-                                localTop.append(SearchMatch(entry: entry, score: score))
+                                localTop.append(Candidate(index: i, score: score, nameLength: entry.rankingNameLength))
                                 if localTop.count >= limit * 4 {
                                     localTop.sort { lhs, rhs in
                                         if lhs.score != rhs.score { return lhs.score > rhs.score }
-                                        return lhs.entry.name.count < rhs.entry.name.count
+                                        return lhs.nameLength < rhs.nameLength
                                     }
                                     localTop.removeSubrange(limit..<localTop.count)
                                     localMinScore = localTop.last?.score ?? Int.min
@@ -573,6 +584,9 @@ public final class FileIndex: @unchecked Sendable {
                         }
                     }
 
+                    for i in localTop.indices {
+                        localTop[i].pathLength = snapshot[localTop[i].index].path.count
+                    }
                     chunkLock.lock()
                     chunkMatches[chunkIdx] = localTop
                     chunkTotals[chunkIdx] = localTotal
@@ -582,7 +596,7 @@ public final class FileIndex: @unchecked Sendable {
                 if token.isCancelled { return }
 
                 var totalMatches = chunkTotals.reduce(0, +)
-                var topMatches: [SearchMatch] = []
+                var topMatches: [Candidate] = []
                 topMatches.reserveCapacity(chunkMatches.reduce(0) { $0 + $1.count })
                 for part in chunkMatches {
                     topMatches.append(contentsOf: part)
@@ -590,13 +604,13 @@ public final class FileIndex: @unchecked Sendable {
 
                 topMatches.sort { lhs, rhs in
                     if lhs.score != rhs.score { return lhs.score > rhs.score }
-                    if lhs.entry.name.count != rhs.entry.name.count {
-                        return lhs.entry.name.count < rhs.entry.name.count
+                    if lhs.nameLength != rhs.nameLength {
+                        return lhs.nameLength < rhs.nameLength
                     }
-                    return lhs.entry.path.count < rhs.entry.path.count
+                    return lhs.pathLength < rhs.pathLength
                 }
 
-                // Real-time stat/lstat on only the top displayed results (<0.5ms):
+                // Real-time stat/lstat on only the top displayed results:
                 // 1) Guarantees deleted "ghost" files NEVER appear
                 // 2) Hydrates live file size & modification date without slowing down full-disk scanning!
                 var verifiedMatches: [SearchMatch] = []
@@ -617,14 +631,15 @@ public final class FileIndex: @unchecked Sendable {
                 if verifiedMatches.count < limit {
                     for match in topMatches {
                         if token.isCancelled { return }
-                        if seenPaths.contains(match.entry.path) { continue }
+                        let entry = snapshot[match.index]
+                        if seenPaths.contains(entry.path) { continue }
                         var st = stat()
-                        if stat(match.entry.path, &st) == 0 || lstat(match.entry.path, &st) == 0 {
-                            seenPaths.insert(match.entry.path)
+                        if stat(entry.path, &st) == 0 || lstat(entry.path, &st) == 0 {
+                            seenPaths.insert(entry.path)
                             let isDir = (st.st_mode & S_IFMT) == S_IFDIR
                             let hydrated = FileEntry(
-                                path: match.entry.path,
-                                name: match.entry.name,
+                                path: entry.path,
+                                name: entry.name,
                                 isDirectory: isDir,
                                 size: isDir ? 0 : Int64(st.st_size),
                                 modifiedAt: TimeInterval(st.st_mtimespec.tv_sec)
@@ -632,13 +647,13 @@ public final class FileIndex: @unchecked Sendable {
                             verifiedMatches.append(SearchMatch(
                                 entry: hydrated,
                                 score: match.score,
-                                highlightRanges: compiled.match(entry: match.entry, options: options)?.1 ?? []
+                                highlightRanges: compiled.match(entry: entry, options: options)?.1 ?? []
                             ))
                             if verifiedMatches.count >= limit {
                                 break
                             }
                         } else if errno == ENOENT || errno == ENOTDIR {
-                            stalePaths.append(match.entry.path)
+                            stalePaths.append(entry.path)
                             totalMatches = max(0, totalMatches - 1)
                         }
                     }

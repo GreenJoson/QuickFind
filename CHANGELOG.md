@@ -2,6 +2,11 @@
 
 [简体中文使用说明](./README.zh-CN.md) · [English guide](./README.md) · [MIT](./LICENSE)
 
+## 未发布 / Unreleased
+
+- **文件搜索**　加快英文和常用汉字的文件名搜索，减少候选结果排序时的重复计算。保留原有评分、应用别名、高亮和文件存在性检查，无需重建索引。
+- **File search**　Faster filename searches for ASCII and common Chinese characters, with less work during sorting. Ranking, app aliases, highlighting and live file checks are preserved. No index rebuild is required.
+
 ## 本次更新概览 / Release highlights
 
 从 v2.2.9 升级至 v2.2.17 的主要变化

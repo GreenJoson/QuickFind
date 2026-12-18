@@ -32,7 +32,10 @@ public struct FileEntry: Identifiable, Hashable, Sendable {
     }
     let asciiName: Bool
     let asciiPath: Bool
+    let basicPath: Bool
     public let isDirectory: Bool
+    // 利用原布局中 Int64 前的对齐空间。全 1 表示不能排除，交给完整匹配器。
+    let namePairMask: UInt32
     public let size: Int64
     public let modifiedAt: TimeInterval
 
@@ -56,12 +59,42 @@ public struct FileEntry: Identifiable, Hashable, Sendable {
         let asciiPath = path.utf8.allSatisfy { $0 < 128 }
         self.asciiName = asciiName
         self.asciiPath = asciiPath
+        self.basicPath = asciiPath || Self.isBasicLiteral(path)
         self.name = asciiName ? name : name.precomposedStringWithCanonicalMapping
         self.lowerName = Self.fold(self.name, ascii: asciiName)
         self.lowerPath = Self.fold(path, ascii: asciiPath)
         let alias = aliasName.map { Self.normalizeConfusableHyphens($0.precomposedStringWithCanonicalMapping).lowercased() } ?? ""
+        let simpleName = asciiName || Self.isBasicLiteral(self.name)
+        namePairMask = simpleName && alias.isEmpty ? Self.pairMask(lowerName) : .max
         let parent = parentPath.flatMap { $0 == (path as NSString).deletingLastPathComponent ? nil : $0 }
         details = alias.isEmpty && parent == nil ? nil : Details(alias: alias, parent: parent)
+    }
+
+    // ASCII 和基本汉字在规范化后可以按字节排除。组合字符等其他情况保留原匹配语义。
+    static func isBasicLiteral(_ text: String) -> Bool {
+        text.unicodeScalars.allSatisfy { $0.value < 128 || (0x4E00...0x9FFF).contains($0.value) }
+    }
+
+    var rankingNameLength: Int {
+        asciiName && namePairMask != .max ? name.utf8.count : name.count
+    }
+
+    // 连续字节对映射到 32 位。碰撞只会多做一次精确检查，不会丢弃真匹配。
+    static func pairMask(_ text: String) -> UInt32 {
+        var mask: UInt32 = 0
+        var previous: UInt32 = 0
+        var first = true
+        for byte in text.utf8 {
+            // Swift 将 CRLF 视为一个字符，不能用字节偏移计分。
+            if byte == 13 { return .max }
+            if !first {
+                let pair = (previous << 8) | UInt32(byte)
+                mask |= 1 &<< ((pair &* 0x9E3779B1) >> 27)
+            }
+            previous = UInt32(byte)
+            first = false
+        }
+        return mask
     }
 
     // 保留完整路径搜索的热数据。已经规范化的小写字符串直接共享原始缓冲区。

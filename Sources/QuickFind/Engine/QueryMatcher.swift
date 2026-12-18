@@ -6,6 +6,14 @@ public enum FileTypeFilter: String, CaseIterable, Identifiable, Sendable {
     case directoriesOnly = "文件夹"
 
     public var id: String { rawValue }
+
+    fileprivate func accepts(_ entry: FileEntry) -> Bool {
+        switch self {
+        case .all: return true
+        case .filesOnly: return !entry.isDirectory
+        case .directoriesOnly: return entry.isDirectory
+        }
+    }
 }
 
 public struct SearchOptions: Sendable, Equatable {
@@ -148,16 +156,43 @@ public struct CompiledQuery: Sendable {
         return CompiledQuery(clauses: clauses, isEmpty: clauses.isEmpty)
     }
 
+    // 单个正向文件名词可直接在 ASCII 中定位并计分。其他条件和高亮仍走完整匹配。
+    struct NameLiteral {
+        let needle: String
+        let requiredPairs: UInt32
+        let caseSensitive: Bool
+        let requiresUnicode: Bool
+    }
+
+    var nameLiteral: NameLiteral? {
+        guard clauses.count == 1, !clauses[0].negated,
+              case let .substring(needle, sensitive, false, filter) = clauses[0].matcher,
+              FileEntry.isBasicLiteral(needle) else { return nil }
+        return NameLiteral(needle: needle, requiredPairs: FileEntry.pairMask(needle.lowercased()),
+                           caseSensitive: sensitive, requiresUnicode: filter == .requiresUnicode)
+    }
+
+    @inline(__always)
+    func searchScore(entry: FileEntry, options: SearchOptions, literal: NameLiteral?) -> Int? {
+        guard let literal, entry.namePairMask != .max else {
+            return match(entry: entry, options: options, highlightsEnabled: false)?.0
+        }
+        guard !(literal.requiresUnicode && entry.asciiName), options.typeFilter.accepts(entry) else { return nil }
+        let target = literal.caseSensitive ? entry.name : entry.lowerName
+        let needle = literal.needle
+        let offset = Self.byteOffset(target, needle)
+        if offset == -1 { return nil }
+        // 汉字的字节偏移与字符偏移不同，只用字节排除，命中后按原规则计分。
+        guard entry.asciiName, let offset else {
+            return match(entry: entry, options: options, highlightsEnabled: false)?.0
+        }
+        let score = Self.nameScore(target, needle, caseSensitive: literal.caseSensitive, entry: entry, offset: offset)
+        return Self.rankedScore(score, entry: entry, nameLength: target.utf8.count)
+    }
+
     /// Evaluate an entry; returns (score, highlightRangesInName) or nil if it does not match.
     public func match(entry: FileEntry, options: SearchOptions, highlightsEnabled: Bool = true) -> (Int, [Range<String.Index>])? {
-        switch options.typeFilter {
-        case .all:
-            break
-        case .filesOnly:
-            if entry.isDirectory { return nil }
-        case .directoriesOnly:
-            if !entry.isDirectory { return nil }
-        }
+        guard options.typeFilter.accepts(entry) else { return nil }
 
         var score = 0
         var highlights: [Range<String.Index>] = []
@@ -175,8 +210,12 @@ public struct CompiledQuery: Sendable {
             }
         }
 
-        // Shorter filenames & shallower paths rank slightly higher
-        score -= min(entry.name.count, 120)
+        return (Self.rankedScore(score, entry: entry, nameLength: entry.name.count),
+                highlightsEnabled ? mergeRanges(highlights) : [])
+    }
+
+    private static func rankedScore(_ base: Int, entry: FileEntry, nameLength: Int) -> Int {
+        var score = base - min(nameLength, 120)
         if entry.isApplication {
             // Prioritize macOS Applications (.app) cleanly above regular files & folders for instant app launching!
             score += 50_000
@@ -186,7 +225,16 @@ public struct CompiledQuery: Sendable {
         } else if entry.isDirectory {
             score += 15
         }
-        return (score, highlightsEnabled ? mergeRanges(highlights) : [])
+        return score
+    }
+
+    private static func nameScore(_ target: String, _ needle: String, caseSensitive: Bool,
+                                  entry: FileEntry, offset: Int) -> Int {
+        if target == needle || (entry.isApplication && !caseSensitive && target == needle + ".app") {
+            return 1100
+        }
+        if offset == 0 { return 550 }
+        return 100 + max(0, 120 - offset * 4)
     }
 
     private func evaluate(_ matcher: TokenMatcher, entry: FileEntry, highlightsEnabled: Bool) -> (matched: Bool, score: Int, nameHighlightRange: Range<String.Index>?) {
@@ -204,26 +252,23 @@ public struct CompiledQuery: Sendable {
             } else {
                 target = caseSensitive ? entry.name : entry.lowerName
             }
+            // 路径匹配没有位置加分或文件名高亮，字节命中后无需再扫描一次。
+            if matchPath, entry.basicPath, filter == .bytes, let offset = Self.byteOffset(target, needle) {
+                return offset < 0 ? (false, 0, nil) : (true, 100, nil)
+            }
             // 别名可能含中文，即便应用文件名是 ASCII 也要完整匹配。
-            if (matchPath ? entry.asciiPath : entry.asciiName) && (matchPath || entry.lowerAlias.isEmpty) {
+            if matchPath ? entry.asciiPath : (entry.asciiName && entry.lowerAlias.isEmpty) {
                 switch filter {
                 case .requiresUnicode: return (false, 0, nil)
-                case .bytes where !Self.containsBytes(target, needle): return (false, 0, nil)
+                case .bytes where Self.byteOffset(target, needle) == -1: return (false, 0, nil)
                 default: break
                 }
             }
             if let range = target.range(of: needle) {
                 var tokenScore = 100
                 if !matchPath {
-                    let appStemMatch = entry.isApplication && !caseSensitive && target == (needle + ".app")
-                    if target == needle || appStemMatch {
-                        tokenScore += 1000
-                    } else if range.lowerBound == target.startIndex {
-                        tokenScore += 450
-                    } else {
-                        let offset = target.distance(from: target.startIndex, to: range.lowerBound)
-                        tokenScore += max(0, 120 - offset * 4)
-                    }
+                    let offset = target.distance(from: target.startIndex, to: range.lowerBound)
+                    tokenScore = Self.nameScore(target, needle, caseSensitive: caseSensitive, entry: entry, offset: offset)
                 }
                 let nameRange: Range<String.Index>? = matchPath || !highlightsEnabled ? nil : mapRange(range, from: target, to: entry.name)
                 return (true, tokenScore, nameRange)
@@ -251,7 +296,7 @@ public struct CompiledQuery: Sendable {
                     switch filter {
                     case .requiresUnicode where ascii: return (false, 0, nil)
                     case .bytes where ascii:
-                        guard Self.containsBytes(lowerHaystack, literal) else { return (false, 0, nil) }
+                        guard Self.byteOffset(lowerHaystack, literal) != -1 else { return (false, 0, nil) }
                     default:
                         guard lowerHaystack.contains(literal) else { return (false, 0, nil) }
                     }
@@ -274,14 +319,16 @@ public struct CompiledQuery: Sendable {
         }
     }
 
+    // -1 表示确定未命中，nil 表示没有连续存储，需要回退到字符串匹配。
     @inline(__always)
-    private static func containsBytes(_ text: String, _ needle: String) -> Bool {
-        guard text.utf8.count >= needle.utf8.count else { return false }
+    private static func byteOffset(_ text: String, _ needle: String) -> Int? {
+        guard text.utf8.count >= needle.utf8.count else { return -1 }
         return text.utf8.withContiguousStorageIfAvailable { bytes in
-            needle.utf8.withContiguousStorageIfAvailable { pattern in
-                memmem(bytes.baseAddress!, bytes.count, pattern.baseAddress!, pattern.count) != nil
-            } ?? true
-        } ?? true
+            needle.utf8.withContiguousStorageIfAvailable { pattern -> Int in
+                guard let hit = memmem(bytes.baseAddress!, bytes.count, pattern.baseAddress!, pattern.count) else { return -1 }
+                return UnsafeRawPointer(bytes.baseAddress!).distance(to: hit)
+            }
+        } ?? nil
     }
 
     private func mapRange(_ range: Range<String.Index>, from source: String, to target: String) -> Range<String.Index>? {
