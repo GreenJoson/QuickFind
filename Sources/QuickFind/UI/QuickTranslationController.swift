@@ -1,5 +1,6 @@
 import AppKit
 import SwiftUI
+import CoreText
 import Carbon
 
 @MainActor
@@ -195,17 +196,13 @@ final class QuickTranslationController {
         panel.hidesOnDeactivate = false
         panel.level = .popUpMenu
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .ignoresCycle]
-        let content = NSHostingView(rootView: TranslationBubble(
-            message: message, result: result, permission: permission, close: { [weak self] in self?.dismiss() }
-        ))
-        let size = content.fittingSize
-        let screen = NSScreen.screens.first { $0.frame.contains(anchor) } ?? NSScreen.main
-        let bounds = (screen?.visibleFrame ?? .zero).insetBy(dx: 8, dy: 8)
-        let x = max(bounds.minX, min(anchor.x - 24, bounds.maxX - size.width))
-        let below = anchor.y - 18 - size.height
-        let y = below < bounds.minY ? min(bounds.maxY - size.height, anchor.y + 18) : below
+        guard let screen = NSScreen.screens.first(where: { $0.frame.contains(anchor) }) ?? NSScreen.main else { return }
+        let bounds = screen.visibleFrame.insetBy(dx: 8, dy: 8)
+        let bubble = TranslationBubble(message: message, result: result, permission: permission,
+                                       close: { [weak self] in self?.dismiss() })
+        let (content, frame) = bubble.layout(at: anchor, in: bounds)
         panel.contentView = content
-        panel.setFrame(NSRect(origin: CGPoint(x: x, y: y), size: size), display: true)
+        panel.setFrame(frame, display: true)
         panel.orderFrontRegardless()
         popup = panel
         watchForInterruption()
@@ -244,6 +241,84 @@ private struct TranslationBubble: View {
     let permission: Bool
     let close: () -> Void
 
+    private static let fontSize: CGFloat = 16
+    private static let lineSpacing: CGFloat = 4
+    private static let inset: CGFloat = 14
+    var width: CGFloat = 372
+    var cappedHeight: CGFloat?
+
+    // 用同一份排版数据比较换行效果，避免在主线程反复创建长译文的 SwiftUI 视图。
+    private func preferredWidth(maximum: CGFloat, availableHeight: CGFloat) -> CGFloat {
+        var bestWidth = min(width, maximum)
+        guard let result, bestWidth < maximum else { return bestWidth }
+
+        let paragraph = NSMutableParagraphStyle()
+        paragraph.lineSpacing = Self.lineSpacing
+        let text = NSAttributedString(string: result.text, attributes: [
+            .font: NSFont.systemFont(ofSize: Self.fontSize), .paragraphStyle: paragraph
+        ])
+        let typesetter = CTFramesetterCreateWithAttributedString(text)
+        var bestHeight = CGFloat.infinity
+        for candidate in [bestWidth, 480, 600, 720, maximum] where candidate <= maximum {
+            let constraint = CGSize(width: candidate - Self.inset * 2, height: .greatestFiniteMagnitude)
+            let height = CTFramesetterSuggestFrameSizeWithConstraints(
+                typesetter, CFRange(), nil, constraint, nil
+            ).height
+            // 硬换行较多时，增加宽度可能无益。
+            if height < bestHeight {
+                bestWidth = candidate
+                bestHeight = height
+            }
+            if height <= min(availableHeight * 0.75, max(230, candidate * 0.7)) || candidate == maximum { break }
+        }
+        return bestWidth
+    }
+
+    @MainActor
+    func layout(at anchor: CGPoint, in bounds: CGRect) -> (NSHostingView<Self>, CGRect) {
+        let maxWidth = min(bounds.width, 816)
+        let maxHeight = floor(bounds.height * 0.92)
+        var bubble = self
+        bubble.width = preferredWidth(maximum: maxWidth, availableHeight: bounds.height)
+        let host = NSHostingView(rootView: bubble)
+        var size = host.fittingSize
+        // SwiftUI 的行高和断行可能与 Core Text 略有不同。需要滚动前先试最宽布局。
+        if result != nil, size.height > maxHeight {
+            if size.width < maxWidth {
+                bubble.width = maxWidth
+                host.rootView = bubble
+                let wider = host.fittingSize
+                if wider.height < size.height { size = wider }
+            }
+            if size.height > maxHeight {
+                size.height = floor(bounds.height * 0.8)
+                bubble.width = size.width
+                bubble.cappedHeight = size.height
+                host.rootView = bubble
+            }
+        }
+
+        // 优先放在选区下方。上下都容不下时，尽量从侧面避开鼠标。
+        let gap: CGFloat = 18
+        var x = anchor.x - 24
+        var y = anchor.y - gap - size.height
+        if y < bounds.minY {
+            if anchor.y + gap + size.height <= bounds.maxY {
+                y = anchor.y + gap
+            } else {
+                if anchor.x + gap + size.width <= bounds.maxX {
+                    x = anchor.x + gap
+                } else if anchor.x - gap - size.width >= bounds.minX {
+                    x = anchor.x - gap - size.width
+                }
+                y = anchor.y - size.height / 2
+            }
+        }
+        x = max(bounds.minX, min(x, bounds.maxX - size.width))
+        y = max(bounds.minY, min(y, bounds.maxY - size.height))
+        return (host, CGRect(origin: CGPoint(x: x, y: y), size: size))
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
@@ -264,11 +339,14 @@ private struct TranslationBubble: View {
             }
             .buttonStyle(.borderless)
             if let result {
-                ScrollView {
-                    Text(result.text).font(.system(size: 16)).lineSpacing(4)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                let translation = Text(result.text).font(.system(size: Self.fontSize)).lineSpacing(Self.lineSpacing)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                if cappedHeight != nil {
+                    ScrollView { translation }
+                } else {
+                    translation
                 }
-                .frame(height: min(230, 26 * CGFloat(max(1, result.text.count / 21 + result.text.components(separatedBy: "\n").count))))
             }
             Text(message).font(.callout).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
             if permission {
@@ -278,8 +356,8 @@ private struct TranslationBubble: View {
                 }
             }
         }
-        .padding(14)
-        .frame(width: 372)
+        .padding(Self.inset)
+        .frame(width: width, height: cappedHeight)
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 14))
     }
 }

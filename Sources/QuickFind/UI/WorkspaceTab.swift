@@ -4,10 +4,10 @@ import Foundation
 public enum AppBrandInfo {
     public static let name = "QuickFind"
     public static var version: String {
-        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.2.18"
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.2.19"
     }
     public static var build: String {
-        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "22"
+        (Bundle.main.infoDictionary?["CFBundleVersion"] as? String) ?? "23"
     }
     public static var versionDisplay: String {
         "v\(version)"
