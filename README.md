@@ -11,7 +11,7 @@ English | [简体中文](./README.zh-CN.md) · [Changelog](./CHANGELOG.md) · [M
 
 ---
 
-## What's new in v2.2.20
+## What's new in v2.2.21
 
 Highlights since v2.2.9
 

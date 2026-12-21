@@ -4,7 +4,7 @@
 
 [English](./README.md) | 简体中文 · [更新日志](./CHANGELOG.md) · [MIT 许可证](./LICENSE)
 
-## v2.2.20 新增与改进
+## v2.2.21 新增与改进
 
 自 v2.2.9 以来的主要变化
 

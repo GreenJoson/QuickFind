@@ -734,7 +734,7 @@ public final class DiskCleanerEngine: @unchecked Sendable {
         var removed: [String] = []
         var freed: Int64 = 0
         var errors: [String] = []
-        var privilegedCandidates: [(stdPath: String, dev: Int32, ino: UInt64, estimatedBytes: Int64, recreateEmptyDir: Bool, originalError: String)] = []
+        var privilegedCandidates: [(stdPath: String, folder: String?, folderId: String?, appName: String, dev: Int32, ino: UInt64, estimatedBytes: Int64, recreateEmptyDir: Bool, originalError: String)] = []
 
         for target in targets {
             let std = (target.path as NSString).standardizingPath
@@ -816,14 +816,29 @@ public final class DiskCleanerEngine: @unchecked Sendable {
                     }
                 }
             } catch {
-                // Only escalate explicitly authorized top-level /Applications/*.app bundles!
-                if allowAdminPrivilegeFallback && isEligibleForPrivilegedAppRemoval(std) {
+                // Escalate explicitly authorized /Applications/*.app or /Applications/<folder>/*.app bundles
+                // (matching scanInstalledApps() depth, excluding Utilities and nested .app bundles).
+                if allowAdminPrivilegeFallback, isEligibleForPrivilegedAppRemoval(std),
+                   let parts = Self.privilegedAppRelativeComponents(std) {
+                    var folderId: String?
+                    var folderValid = true
+                    if let folder = parts.folder {
+                        var folderSt = stat()
+                        if lstat("/Applications/" + folder, &folderSt) == 0,
+                           (folderSt.st_mode & S_IFMT) == S_IFDIR {
+                            folderId = "\(folderSt.st_dev):\(folderSt.st_ino)"
+                        } else {
+                            folderValid = false
+                        }
+                    }
                     var st = stat()
-                    if lstat(std, &st) == 0 {
-                        privilegedCandidates.append((std, st.st_dev, st.st_ino, target.estimatedBytes, target.recreateEmptyDir, error.localizedDescription))
+                    if folderValid && lstat(std, &st) == 0 {
+                        privilegedCandidates.append((std, parts.folder, folderId, parts.appName, st.st_dev, st.st_ino, target.estimatedBytes, target.recreateEmptyDir, error.localizedDescription))
                     } else {
                         errors.append("\((std as NSString).lastPathComponent)：\(error.localizedDescription)")
                     }
+                } else if isPermissionError(error) && std.hasPrefix("/Applications/") && !isEligibleForPrivilegedAppRemoval(std) {
+                    errors.append("\((std as NSString).lastPathComponent)：权限不足且不在自动提权范围内，请在访达中手动移除或使用软件自带卸载器（\(error.localizedDescription)）")
                 } else {
                     errors.append("\((std as NSString).lastPathComponent)：\(error.localizedDescription)")
                 }
@@ -972,22 +987,43 @@ public final class DiskCleanerEngine: @unchecked Sendable {
 
         var idx = 6
         while idx + 1 < arguments.count {
-            let appName = arguments[idx]
-            let expectedId = arguments[idx + 1]
+            let rawRelPath = arguments[idx]
+            let expectedIdSpec = arguments[idx + 1]
             idx += 2
 
-            guard !appName.isEmpty, !appName.contains("/"), appName != ".", appName != "..", appName.hasSuffix(".app") else {
+            guard let parsed = parsePrivilegedRelativeEntry(relPath: rawRelPath, expectedIdSpec: expectedIdSpec) else {
                 return 13
             }
 
+            let parentFD: Int32
+            var closeParentFD = false
+            if let folderName = parsed.folder, let expectedFolderId = parsed.expectedFolderId {
+                let subFD = openat(appsFD, folderName, O_RDONLY | O_DIRECTORY | O_NOFOLLOW)
+                guard subFD >= 0 else { return 14 }
+                var subSt = stat()
+                guard fstat(subFD, &subSt) == 0,
+                      "\(subSt.st_dev):\(subSt.st_ino)" == expectedFolderId else {
+                    close(subFD)
+                    return 14
+                }
+                parentFD = subFD
+                closeParentFD = true
+            } else {
+                parentFD = appsFD
+            }
+            defer { if closeParentFD { close(parentFD) } }
+
+            let appName = parsed.appName
+            let expectedId = parsed.expectedAppId
+
             var targetSt = stat()
-            guard fstatat(appsFD, appName, &targetSt, AT_SYMLINK_NOFOLLOW) == 0,
+            guard fstatat(parentFD, appName, &targetSt, AT_SYMLINK_NOFOLLOW) == 0,
                   "\(targetSt.st_dev):\(targetSt.st_ino)" == expectedId else {
                 return 14
             }
 
             if mode == "permanent" {
-                guard removeVerifiedRelativeEntry(parentFD: appsFD, name: appName, expectedId: expectedId) else { return 15 }
+                guard removeVerifiedRelativeEntry(parentFD: parentFD, name: appName, expectedId: expectedId) else { return 15 }
             } else if mode == "trash" {
                 let stageName = "QuickFind_Trashed_\(UUID().uuidString)"
                 // 1. Create exclusive root-owned staging dir via pinned trashFD (cannot follow symlink or collide)
@@ -998,7 +1034,7 @@ public final class DiskCleanerEngine: @unchecked Sendable {
                     return 16
                 }
                 // 2. Atomically move app bundle FD-to-FD exclusively (RENAME_EXCL)
-                let moved = renameatx_np(appsFD, appName, stageFD, appName, UInt32(RENAME_EXCL)) == 0
+                let moved = renameatx_np(parentFD, appName, stageFD, appName, UInt32(RENAME_EXCL)) == 0
                 if !moved {
                     close(stageFD)
                     _ = unlinkat(trashFD, stageName, AT_REMOVEDIR)
@@ -1009,7 +1045,7 @@ public final class DiskCleanerEngine: @unchecked Sendable {
                 let idMatches = (fstatat(stageFD, appName, &verifySt, AT_SYMLINK_NOFOLLOW) == 0)
                     && ("\(verifySt.st_dev):\(verifySt.st_ino)" == expectedId)
                 if !idMatches {
-                    _ = renameatx_np(stageFD, appName, appsFD, appName, UInt32(RENAME_EXCL))
+                    _ = renameatx_np(stageFD, appName, parentFD, appName, UInt32(RENAME_EXCL))
                     close(stageFD)
                     _ = unlinkat(trashFD, stageName, AT_REMOVEDIR)
                     return 14
@@ -1082,15 +1118,72 @@ public final class DiskCleanerEngine: @unchecked Sendable {
         return lstat(path, &st) == 0 && (st.st_mode & S_IFMT) == S_IFLNK
     }
 
-    /// Strict allowlist for privileged removal: ONLY direct `.app` bundles inside `/Applications/` (no nested arbitrary paths).
-    private func isEligibleForPrivilegedAppRemoval(_ path: String) -> Bool {
-        guard isSafeToRemove(path),
-              path.hasPrefix("/Applications/"),
-              path.hasSuffix(".app") else {
+    /// Parses an allowlisted `/Applications/*.app` or `/Applications/<folder>/*.app` path
+    /// (matching `scanInstalledApps()` depth, excluding `Utilities` and nested `.app` bundles).
+    static func privilegedAppRelativeComponents(_ path: String) -> (folder: String?, appName: String)? {
+        let prefix = "/Applications/"
+        guard path.hasPrefix(prefix), path.hasSuffix(".app") else {
+            return nil
+        }
+        let suffix = String(path.dropFirst(prefix.count))
+        let parts = suffix.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        switch parts.count {
+        case 1:
+            let appName = parts[0]
+            guard !appName.isEmpty, appName != ".", appName != "..", appName.hasSuffix(".app") else {
+                return nil
+            }
+            return (nil, appName)
+        case 2:
+            let folder = parts[0]
+            let appName = parts[1]
+            guard !folder.isEmpty, folder != ".", folder != "..",
+                  folder != "Utilities", !folder.hasSuffix(".app"),
+                  !appName.isEmpty, appName != ".", appName != "..", appName.hasSuffix(".app") else {
+                return nil
+            }
+            return (folder, appName)
+        default:
+            return nil
+        }
+    }
+
+    static func parsePrivilegedRelativeEntry(
+        relPath: String,
+        expectedIdSpec: String
+    ) -> (folder: String?, expectedFolderId: String?, appName: String, expectedAppId: String)? {
+        guard !relPath.isEmpty, !relPath.hasPrefix("/"),
+              let parts = privilegedAppRelativeComponents("/Applications/" + relPath) else {
+            return nil
+        }
+        let idParts = expectedIdSpec.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        if let folder = parts.folder {
+            guard idParts.count == 2,
+                  isValidDevInoSpec(idParts[0]),
+                  isValidDevInoSpec(idParts[1]) else {
+                return nil
+            }
+            return (folder, idParts[0], parts.appName, idParts[1])
+        } else {
+            guard idParts.count == 1, isValidDevInoSpec(idParts[0]) else {
+                return nil
+            }
+            return (nil, nil, parts.appName, idParts[0])
+        }
+    }
+
+    private static func isValidDevInoSpec(_ value: String) -> Bool {
+        let pair = value.split(separator: ":", omittingEmptySubsequences: false)
+        return pair.count == 2 && Int32(pair[0]) != nil && UInt64(pair[1]) != nil
+    }
+
+    /// Strict allowlist for privileged removal: direct `/Applications/*.app` bundles or one-level vendor subfolder
+    /// `/Applications/<folder>/*.app` bundles (excluding `Utilities`, nested `.app` bundles, and deeper paths).
+    func isEligibleForPrivilegedAppRemoval(_ path: String) -> Bool {
+        guard isSafeToRemove(path) else {
             return false
         }
-        let parent = (path as NSString).deletingLastPathComponent
-        return parent == "/Applications"
+        return Self.privilegedAppRelativeComponents(path) != nil
     }
 
     private func isPermissionError(_ error: Error) -> Bool {
@@ -1111,10 +1204,10 @@ public final class DiskCleanerEngine: @unchecked Sendable {
         return false
     }
 
-    /// Prompts macOS native Touch ID / Administrator dialog to remove validated `/Applications/*.app` bundles.
-    /// Re-verifies non-symlink `/Applications` and exact `(st_dev, st_ino)` AFTER privilege elevation (TOCTOU-safe).
+    /// Prompts macOS native Touch ID / Administrator dialog to remove validated `/Applications/*.app` or `/Applications/<folder>/*.app` bundles.
+    /// Re-verifies non-symlink `/Applications`, optional `<folder>`, and exact `(st_dev, st_ino)` AFTER privilege elevation (TOCTOU-safe).
     private func executePrivilegedAppRemoval(
-        candidates: [(stdPath: String, dev: Int32, ino: UInt64, estimatedBytes: Int64, recreateEmptyDir: Bool, originalError: String)],
+        candidates: [(stdPath: String, folder: String?, folderId: String?, appName: String, dev: Int32, ino: UInt64, estimatedBytes: Int64, recreateEmptyDir: Bool, originalError: String)],
         permanent: Bool
     ) -> String? {
         let safeCandidates = candidates.filter { isEligibleForPrivilegedAppRemoval($0.stdPath) }
@@ -1156,8 +1249,13 @@ public final class DiskCleanerEngine: @unchecked Sendable {
             "\(gid)"
         ]
         for item in safeCandidates {
-            argv.append((item.stdPath as NSString).lastPathComponent)
-            argv.append("\(item.dev):\(item.ino)")
+            if let folder = item.folder, let folderId = item.folderId {
+                argv.append("\(folder)/\(item.appName)")
+                argv.append("\(folderId)/\(item.dev):\(item.ino)")
+            } else {
+                argv.append(item.appName)
+                argv.append("\(item.dev):\(item.ino)")
+            }
         }
 
         let shellCmd = argv.map(Self.shellSingleQuote).joined(separator: " ")
