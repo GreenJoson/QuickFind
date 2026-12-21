@@ -4,17 +4,22 @@
 
 ## 本次更新概览 / Release highlights
 
-从 v2.2.9 升级至 v2.2.19 的主要变化
+从 v2.2.9 升级至 v2.2.20 的主要变化
 
 - **新增**　支持自定义全局快捷键、网页划词浮窗、输入框中译英、优先免费翻译和最近截图管理。
 - **改进**　划词翻译浮窗自动调整大小和位置。加快文件名搜索和结果排序。文件索引增量保存，重建时可继续搜索。区域截图先定格再框选。翻译设置的帮助文字移到对应选项下方。
-- **修复**　解决部分编辑器按一次快捷键只选中原文、空格触发漏判及临时目录旧路径残留等问题。
+- **修复**　修复英文文章夹杂少量汉字时被误判为中文并原样返回英文的问题；解决部分编辑器按一次快捷键只选中原文、空格触发漏判及临时目录旧路径残留等问题。
 - **升级提示**　原有连按空格开关状态会保留。触发次数由 3 次改为至少 4 次，快速多按只翻译一次。首次使用时可在「偏好设置 → 翻译」开启。
 - **已知限制**　文件变更通知受 macOS 调度影响，系统繁忙时新文件可能延迟数秒出现在结果中。
 
 This update adds custom hotkeys, an automatically sized translation popup for browser selections, in-place Chinese-to-English replacement, free-engine priority and screenshot history controls. Filename searches and sorting are faster. Index updates use incremental saves. The repeated-space setting is preserved on upgrade and requires four or more taps.
 
 ---
+
+## [v2.2.20] - 2026-12-21
+
+- **翻译语言识别**　自动翻译改按汉字数与英文词数判断主语言，英文文章夹杂少量汉字（如引用中文词语）时不再误判为中文而原样返回英文，同时保留中文夹带英文术语或文件名时的中译英判断。Google 自动翻译若检测到源语言与目标语言相同，会自动翻转目标语言（`en` ↔ `zh-CN`）重试一次。输入框原地翻译触发逻辑不变。
+- **Translation language detection**　Auto translation now compares CJK character count against Latin word count so English text quoting a few Chinese characters still translates into Chinese, while Chinese text containing English identifiers or filenames still translates into English. When Google auto mode detects the same language as the requested target, QuickFind retries once with the flipped target (`en` ↔ `zh-CN`). In-place input translation triggering is unchanged.
 
 ## [v2.2.19] - 2026-12-19
 

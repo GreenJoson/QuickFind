@@ -375,12 +375,66 @@ public final class TranslationService: @unchecked Sendable {
         return false
     }
 
-    public static func resolveLanguages(text: String, target: TranslationTargetLanguage) -> (source: String, target: TranslationTargetLanguage) {
-        let hasCN = containsChinese(text)
-        if target == .auto {
-            return hasCN ? ("zh-CN", .en) : ("en", .zhCN)
+    /// Returns true when CJK characters outweigh Latin words, so English articles
+    /// containing a few quoted Chinese characters still translate into Chinese,
+    /// while Chinese text containing identifiers like "SwiftUI" stays Chinese.
+    public static func isPredominantlyChinese(_ text: String) -> Bool {
+        var cjkCount = 0
+        var latinWordCount = 0
+        var inLatinWord = false
+
+        for scalar in text.unicodeScalars {
+            if (0x4E00...0x9FFF).contains(scalar.value)
+                || (0x3400...0x4DBF).contains(scalar.value)
+                || (0xF900...0xFAFF).contains(scalar.value)
+                || (0x20000...0x2EBEF).contains(scalar.value) {
+                cjkCount += 1
+                inLatinWord = false
+            } else if (0x41...0x5A).contains(scalar.value)
+                || (0x61...0x7A).contains(scalar.value)
+                || (0x00C0...0x024F).contains(scalar.value) {
+                if !inLatinWord {
+                    latinWordCount += 1
+                    inLatinWord = true
+                }
+            } else if scalar.value == 0x27 || scalar.value == 0x2019 {
+                // Keep contractions like "I've" / "don't" as a single Latin word.
+                continue
+            } else {
+                inLatinWord = false
+            }
         }
-        let src = hasCN ? "zh-CN" : "en"
+
+        guard cjkCount > 0 else { return false }
+        guard latinWordCount > 0 else { return true }
+        return cjkCount >= latinWordCount
+    }
+
+    static func flippedAutoTargetIfSameLanguage(
+        detectedLang: String?,
+        currentTarget: TranslationTargetLanguage,
+        isAutoMode: Bool
+    ) -> TranslationTargetLanguage? {
+        guard isAutoMode, let raw = detectedLang?.lowercased(), !raw.isEmpty else {
+            return nil
+        }
+        let detectedIsChinese = raw.hasPrefix("zh")
+        let detectedIsEnglish = raw == "en" || raw.hasPrefix("en-")
+        if currentTarget == .en && detectedIsEnglish {
+            return .zhCN
+        }
+        if currentTarget == .zhCN && detectedIsChinese {
+            return .en
+        }
+        return nil
+    }
+
+    public static func resolveLanguages(text: String, target: TranslationTargetLanguage) -> (source: String, target: TranslationTargetLanguage) {
+        let isCN = isPredominantlyChinese(text)
+        if target == .auto {
+            return isCN ? ("zh-CN", .en) : ("en", .zhCN)
+        }
+        let src = isCN ? "zh-CN" : "en"
         return (src, target)
     }
 
@@ -421,7 +475,7 @@ public final class TranslationService: @unchecked Sendable {
             }
             if config.enableGoogle {
                 group.addTask {
-                    await self.translateWithGoogle(text: cleanText, target: resolved.target)
+                    await self.translateWithGoogle(text: cleanText, target: resolved.target, autoFlip: target == .auto)
                 }
             }
             if purpose != .input && config.enableYoudao && isSingleShortTerm {
@@ -650,7 +704,26 @@ public final class TranslationService: @unchecked Sendable {
 
     // MARK: - Engine 2: Google Translate (Free, POST for Long Articles)
 
-    private func translateWithGoogle(text: String, target: TranslationTargetLanguage) async -> TranslationResult {
+    private func translateWithGoogle(
+        text: String,
+        target: TranslationTargetLanguage,
+        autoFlip: Bool = false
+    ) async -> TranslationResult {
+        let first = await requestGoogle(text: text, target: target)
+        guard first.hasUsableText,
+              let flipped = Self.flippedAutoTargetIfSameLanguage(
+                  detectedLang: first.detectedSourceLang,
+                  currentTarget: target,
+                  isAutoMode: autoFlip
+              ),
+              !Task.isCancelled else {
+            return first
+        }
+        let retried = await requestGoogle(text: text, target: flipped)
+        return retried.hasUsableText ? retried : first
+    }
+
+    private func requestGoogle(text: String, target: TranslationTargetLanguage) async -> TranslationResult {
         let start = CFAbsoluteTimeGetCurrent()
 
         // Primary endpoint: POST clients5.google.com/translate_a/t so multi-page articles never hit URL length limits
