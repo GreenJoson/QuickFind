@@ -29,6 +29,48 @@ actor ExternalText {
         }
     }
 
+    /// UI chrome controls where mouse drags should NEVER trigger automatic selection translation.
+    private static let nonTextChromeRoles: Set<String> = [
+        kAXButtonRole, kAXCheckBoxRole, kAXRadioButtonRole, kAXPopUpButtonRole,
+        kAXMenuButtonRole, kAXMenuItemRole, kAXMenuBarItemRole, kAXMenuBarRole, kAXMenuRole,
+        kAXSliderRole, kAXValueIndicatorRole, kAXScrollBarRole, kAXSplitterRole,
+        kAXToolbarRole, kAXTabGroupRole, "AXTitleBar", "AXCloseButton", "AXMinimizeButton",
+        "AXZoomButton", "AXFullScreenButton", "AXDockItem", "AXDesktop",
+        kAXImageRole, kAXColorWellRole, kAXIncrementorRole, kAXBusyIndicatorRole,
+        kAXProgressIndicatorRole, kAXRulerRole, kAXRulerMarkerRole, kAXMatteRole
+    ]
+
+    /// Additional container roles where clipboard `⌘C` fallback must not run during automatic drags
+    /// (e.g. Finder file lists, sidebar outlines, icon grids).
+    private static let clipboardDisallowedRoles: Set<String> = nonTextChromeRoles.union([
+        kAXOutlineRole, kAXTableRole, kAXBrowserRole
+    ])
+
+    /// System/desktop apps where automatic clipboard `⌘C` fallback should not run.
+    private static let clipboardDisallowedBundles: Set<String> = [
+        "com.apple.finder",
+        "com.apple.dock",
+        "com.apple.controlcenter",
+        "com.apple.notificationcenterui",
+        "com.apple.loginwindow",
+        "com.apple.SystemUIServer",
+        "com.apple.Spotlight",
+        "com.apple.screencaptureui"
+    ]
+
+    nonisolated static func isRoleEligibleForAutomaticSelection(_ role: String?) -> Bool {
+        guard let role else { return true }
+        return !nonTextChromeRoles.contains(role)
+    }
+
+    nonisolated static func isRoleEligibleForClipboardFallback(_ role: String?, bundleId: String?) -> Bool {
+        if let bundleId, clipboardDisallowedBundles.contains(bundleId) {
+            return false
+        }
+        guard let role else { return true }
+        return !clipboardDisallowedRoles.contains(role)
+    }
+
     private func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
         var result: CFTypeRef?
         guard AXUIElementCopyAttributeValue(element, name as CFString, &result) == .success else { return nil }
@@ -56,33 +98,103 @@ actor ExternalText {
 
     private func selectedText(_ source: AXUIElement) -> String? {
         if let text = attribute(source, kAXSelectedTextAttribute) as? String, !text.isEmpty { return text }
-        // Chromium 和 WebKit 的正文选区可能横跨多个节点，使用网页级文本标记读取。
+        // Chromium、Electron 和 WebKit 的正文选区可能横跨多个节点，使用网页级文本标记读取。
         guard let markers = attribute(source, kAXSelectedTextMarkerRangeAttribute) else { return nil }
         var value: CFTypeRef?
         guard AXUIElementCopyParameterizedAttributeValue(
             source, kAXStringForTextMarkerRangeParameterizedAttribute as CFString, markers, &value
         ) == .success else { return nil }
-        return value as? String
+        guard let text = value as? String, !text.isEmpty else { return nil }
+        return text
     }
 
-    func selection(pid: pid_t, webPoint: CGPoint?) -> String? {
-        guard let focused = focus(pid) else { return nil }
-        if webPoint == nil, let text = selectedText(focused), !text.isEmpty { return text }
-        var current: AXUIElement? = focused
-        if let point = webPoint {
-            guard !isField(focused), element(focused, kAXEditableAncestorAttribute) == nil else { return nil }
-            let app = AXUIElementCreateApplication(pid)
-            AXUIElementSetMessagingTimeout(app, 0.3)
-            guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &current) == .success else { return nil }
-        }
-        for _ in 0..<32 {
-            guard !Task.isCancelled, let node = current, !protected(node), !isField(node) else { return nil }
+    /// Walks up to 96 ancestor levels (handling deep React/Tailwind/Shadow DOMs and nested native containers)
+    /// checking direct selected text & WebArea marker ranges at every level.
+    private func readSelectionWalkingUp(from startNode: AXUIElement?) -> String? {
+        var current = startNode
+        for _ in 0..<96 {
+            guard !Task.isCancelled, let node = current else { return nil }
+            if protected(node) { return nil }
+            if let text = selectedText(node), !text.isEmpty {
+                return text
+            }
             let role = attribute(node, kAXRoleAttribute) as? String
-            if role == "AXWebArea" { return selectedText(node) }
             if role == kAXWindowRole || role == kAXApplicationRole { return nil }
             current = element(node, kAXParentAttribute)
         }
         return nil
+    }
+
+    private func hitElement(app: AXUIElement, at point: CGPoint?) -> AXUIElement? {
+        guard let point else { return nil }
+        var hit: AXUIElement?
+        guard AXUIElementCopyElementAtPosition(app, Float(point.x), Float(point.y), &hit) == .success else { return nil }
+        return hit
+    }
+
+    /// Reads the currently selected text globally across ANY macOS app or browser:
+    /// 1. Direct AX read from hit-tested end/start nodes and their ancestor chain (up to 96 hops) + focused element.
+    /// 2. Safe, non-destructive temporary clipboard `⌘C` fallback when apps/webpages (Chromium/Electron/PDF/WeChat/iframes)
+    ///    do not expose `AXSelectedText` reliably, restoring the user's exact clipboard immediately afterward.
+    func selection(
+        pid: pid_t,
+        startPoint: CGPoint?,
+        endPoint: CGPoint?,
+        isAutomaticDrag: Bool,
+        allowClipboardFallback: Bool = true
+    ) async -> String? {
+        guard AXIsProcessTrusted(), !IsSecureEventInputEnabled(), pid != getpid(),
+              let frontApp = NSWorkspace.shared.frontmostApplication,
+              frontApp.processIdentifier == pid else {
+            return nil
+        }
+
+        let bundleId = frontApp.bundleIdentifier
+        let app = AXUIElementCreateApplication(pid)
+        AXUIElementSetMessagingTimeout(app, 0.35)
+
+        let endHit = hitElement(app: app, at: endPoint)
+        let startHit = hitElement(app: app, at: startPoint)
+
+        if let endHit, protected(endHit) { return nil }
+        if let startHit, protected(startHit) { return nil }
+
+        let endRole = endHit.flatMap { attribute($0, kAXRoleAttribute) as? String }
+        let startRole = startHit.flatMap { attribute($0, kAXRoleAttribute) as? String }
+
+        // Guard automatic mouse drags against non-text UI chrome (scrollbars, sliders, splitters, buttons, titlebar).
+        if isAutomaticDrag {
+            let endEligible = Self.isRoleEligibleForAutomaticSelection(endRole)
+            let startEligible = Self.isRoleEligibleForAutomaticSelection(startRole)
+            if !endEligible && !startEligible {
+                return nil
+            }
+        }
+
+        // Stage 1: Zero-clipboard direct Accessibility read (check endHit -> startHit -> focused).
+        if let text = readSelectionWalkingUp(from: endHit) {
+            return text
+        }
+        if let text = readSelectionWalkingUp(from: startHit) {
+            return text
+        }
+        if let focused = element(app, kAXFocusedUIElementAttribute), !protected(focused) {
+            if let text = readSelectionWalkingUp(from: focused) {
+                return text
+            }
+        }
+
+        // Stage 2: Safe temporary clipboard `⌘C` fallback for websites/apps that don't expose AX selection
+        // (deep/custom DOMs, iframes, Electron apps like T3 Code / VS Code / Slack / Notion, WeChat, PDFs, etc.).
+        guard allowClipboardFallback, !Task.isCancelled else { return nil }
+        if isAutomaticDrag {
+            let roleForFallback = endRole ?? startRole
+            guard Self.isRoleEligibleForClipboardFallback(roleForFallback, bundleId: bundleId) else {
+                return nil
+            }
+        }
+
+        return await TemporaryCopy.capture(from: pid)
     }
 
     private func isField(_ node: AXUIElement) -> Bool {
@@ -191,6 +303,77 @@ actor ExternalText {
     }
 }
 
+// MARK: - Non-Destructive Temporary Clipboard Helpers
+
+/// Safely reads selection from apps/webpages that don't expose AXSelectedText by backing up the clipboard,
+/// posting `⌘C` to the frontmost app, reading plain text (ignoring file URLs), and restoring the clipboard immediately.
+@MainActor
+private enum TemporaryCopy {
+    static func capture(from pid: pid_t) async -> String? {
+        guard !Task.isCancelled, !IsSecureEventInputEnabled(),
+              NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else {
+            return nil
+        }
+
+        let board = NSPasteboard.general
+        let initialChangeCount = board.changeCount
+        guard let backup = snapshotPasteboard(board) else { return nil }
+
+        guard let down = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_C), keyDown: true),
+              let up = CGEvent(keyboardEventSource: nil, virtualKey: CGKeyCode(kVK_ANSI_C), keyDown: false) else {
+            return nil
+        }
+        down.flags = .maskCommand
+        up.flags = .maskCommand
+        down.postToPid(pid)
+        up.postToPid(pid)
+
+        var copiedCount = initialChangeCount
+        for delay in [15, 20, 25, 30, 35, 45] {
+            try? await Task.sleep(for: .milliseconds(delay))
+            if Task.isCancelled { break }
+            if board.changeCount != initialChangeCount {
+                copiedCount = board.changeCount
+                break
+            }
+        }
+
+        guard copiedCount != initialChangeCount else {
+            // App didn't copy anything (e.g. empty whitespace drag) — clipboard was never modified.
+            return nil
+        }
+
+        let isFileCopy = (board.types?.contains(.fileURL) == true)
+        let copiedText: String? = isFileCopy ? nil : board.string(forType: .string)
+
+        // Restore the user's original clipboard immediately if no external change occurred after our copy.
+        if board.changeCount == copiedCount {
+            board.clearContents()
+            if !backup.isEmpty {
+                board.writeObjects(backup)
+            }
+        }
+
+        guard !Task.isCancelled, let text = copiedText, !text.isEmpty else { return nil }
+        return text
+    }
+
+    fileprivate static func snapshotPasteboard(_ board: NSPasteboard) -> [NSPasteboardItem]? {
+        let originals = board.pasteboardItems
+        guard originals != nil || board.types?.isEmpty == true else { return nil }
+        var saved: [NSPasteboardItem] = []
+        for original in originals ?? [] {
+            let copy = NSPasteboardItem()
+            guard !original.types.isEmpty else { return nil }
+            for type in original.types {
+                guard let data = original.data(forType: type), copy.setData(data, forType: type) else { return nil }
+            }
+            saved.append(copy)
+        }
+        return saved
+    }
+}
+
 // 临时借用系统剪贴板，只在直接写入无效时使用，原内容不落盘。
 @MainActor
 private final class TemporaryPaste {
@@ -205,18 +388,7 @@ private final class TemporaryPaste {
     static func prepare(_ text: String) -> TemporaryPaste? {
         let board = NSPasteboard.general
         let before = board.changeCount
-        // 无法完整备份时不接管剪贴板，尤其不能把读取权限不足误判成空剪贴板。
-        let originals = board.pasteboardItems
-        guard originals != nil || board.types?.isEmpty == true else { return nil }
-        var saved: [NSPasteboardItem] = []
-        for original in originals ?? [] {
-            let copy = NSPasteboardItem()
-            guard !original.types.isEmpty else { return nil }
-            for type in original.types {
-                guard let data = original.data(forType: type), copy.setData(data, forType: type) else { return nil }
-            }
-            saved.append(copy)
-        }
+        guard let saved = TemporaryCopy.snapshotPasteboard(board) else { return nil }
         let item = NSPasteboardItem()
         guard item.setString(text, forType: .string),
               item.setData(Data(), forType: .init("org.nspasteboard.TransientType")),

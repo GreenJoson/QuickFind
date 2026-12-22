@@ -11,7 +11,7 @@ final class QuickTranslationController {
     private var mouseMonitor: Any?
     private var dismissMonitor: Any?
     private var activationObserver: NSObjectProtocol?
-    private var mouseDown: (point: CGPoint, pid: pid_t)?
+    private var mouseDown: (point: CGPoint, pid: pid_t, windowBounds: CGRect?)?
     private var automatic = false
     private var spaceMonitor: Any?
     private var spaceCount = 0
@@ -19,11 +19,32 @@ final class QuickTranslationController {
     private var lastSpaceTime: TimeInterval = 0
     private var pendingSpace: Task<Void, Never>?
 
-    private static let browsers: Set<String> = [
-        "com.google.Chrome", "com.google.Chrome.canary", "com.apple.Safari", "com.apple.SafariTechnologyPreview",
-        "com.microsoft.edgemac", "com.brave.Browser", "company.thebrowser.Browser",
-        "org.mozilla.firefox", "org.chromium.Chromium", "com.vivaldi.Vivaldi", "com.operasoftware.Opera"
+    /// System shell processes where automatic drag-selection should never run.
+    nonisolated private static let ignoredAutoBundles: Set<String> = [
+        "com.apple.dock",
+        "com.apple.controlcenter",
+        "com.apple.notificationcenterui",
+        "com.apple.loginwindow",
+        "com.apple.SystemUIServer",
+        "com.apple.Spotlight",
+        "com.apple.screencaptureui"
     ]
+
+    nonisolated static func shouldTrackAutomaticSelection(bundleId: String?, pid: pid_t, selfPID: pid_t = getpid()) -> Bool {
+        guard pid != selfPID else { return false }
+        if let bundleId, ignoredAutoBundles.contains(bundleId) {
+            return false
+        }
+        return true
+    }
+
+    nonisolated static func windowFrameChanged(_ before: CGRect?, _ after: CGRect?) -> Bool {
+        guard let before, let after else { return false }
+        return abs(before.origin.x - after.origin.x) > 1.0
+            || abs(before.origin.y - after.origin.y) > 1.0
+            || abs(before.width - after.width) > 1.0
+            || abs(before.height - after.height) > 1.0
+    }
 
     func configureRepeatedSpace(_ enabled: Bool) {
         if let spaceMonitor { NSEvent.removeMonitor(spaceMonitor) }
@@ -63,7 +84,7 @@ final class QuickTranslationController {
             let count = self.spaceCount
             self.spaceCount = 0
             self.pendingSpace = nil
-            self.request(pid: pid, webPoint: nil, input: true, triggerSpaces: count, noSelection: {})
+            self.request(pid: pid, startPoint: nil, endPoint: nil, input: true, triggerSpaces: count, noSelection: {})
         }
     }
 
@@ -78,22 +99,58 @@ final class QuickTranslationController {
         }
     }
 
+    private func frontWindowBounds(for pid: pid_t) -> CGRect? {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else {
+            return nil
+        }
+        for info in list {
+            guard (info[kCGWindowOwnerPID as String] as? pid_t) == pid,
+                  (info[kCGWindowLayer as String] as? Int) == 0,
+                  let dict = info[kCGWindowBounds as String] as? NSDictionary,
+                  let rect = CGRect(dictionaryRepresentation: dict) else {
+                continue
+            }
+            return rect
+        }
+        return nil
+    }
+
     private func trackSelection(_ event: NSEvent) {
         guard let app = NSWorkspace.shared.frontmostApplication,
-              let bundle = app.bundleIdentifier, Self.browsers.contains(bundle),
+              Self.shouldTrackAutomaticSelection(bundleId: app.bundleIdentifier, pid: app.processIdentifier),
               let point = event.cgEvent?.location else {
             mouseDown = nil
             return
         }
+        // Ignore clicks inside our own non-activating translation popup
+        if let popup, popup.isVisible, popup.frame.contains(NSEvent.mouseLocation) {
+            mouseDown = nil
+            return
+        }
         if event.type == .leftMouseDown {
-            mouseDown = (point, app.processIdentifier)
+            let mods = event.modifierFlags.intersection([.command, .control, .option])
+            guard mods.isEmpty else {
+                mouseDown = nil
+                return
+            }
+            mouseDown = (point, app.processIdentifier, frontWindowBounds(for: app.processIdentifier))
             return
         }
         defer { mouseDown = nil }
         guard let start = mouseDown, start.pid == app.processIdentifier,
-              event.clickCount > 1 || hypot(start.point.x - point.x, start.point.y - point.y) >= 5,
+              event.modifierFlags.intersection([.command, .control, .option]).isEmpty,
               AXIsProcessTrusted() else { return }
-        request(pid: start.pid, webPoint: start.point, input: false, noSelection: {})
+
+        // Skip if the user moved or resized the window instead of selecting text
+        if Self.windowFrameChanged(start.windowBounds, frontWindowBounds(for: app.processIdentifier)) {
+            return
+        }
+
+        let isDrag = hypot(start.point.x - point.x, start.point.y - point.y) >= 8
+        let isWordOrParagraphClick = event.clickCount == 2 || event.clickCount == 3
+        guard isDrag || isWordOrParagraphClick else { return }
+
+        request(pid: start.pid, startPoint: start.point, endPoint: point, input: false, noSelection: {})
     }
 
     func translateSelection(noSelection: @escaping () -> Void) {
@@ -103,24 +160,32 @@ final class QuickTranslationController {
             noSelection()
             return
         }
-        request(pid: app.processIdentifier, webPoint: nil, input: false, noSelection: noSelection)
+        request(pid: app.processIdentifier, startPoint: nil, endPoint: nil, input: false, noSelection: noSelection)
     }
 
     func translateInput() {
         guard let app = NSWorkspace.shared.frontmostApplication, app.processIdentifier != getpid() else { return }
-        request(pid: app.processIdentifier, webPoint: nil, input: true, noSelection: {})
+        request(pid: app.processIdentifier, startPoint: nil, endPoint: nil, input: true, noSelection: {})
     }
 
-    private func request(pid: pid_t, webPoint: CGPoint?, input: Bool, triggerSpaces: Int? = nil, noSelection: @escaping () -> Void) {
+    private func request(
+        pid: pid_t,
+        startPoint: CGPoint?,
+        endPoint: CGPoint?,
+        input: Bool,
+        triggerSpaces: Int? = nil,
+        noSelection: @escaping () -> Void
+    ) {
         dismiss()
-        automatic = webPoint != nil
+        let isAutomaticDrag = (startPoint != nil || endPoint != nil)
+        automatic = isAutomaticDrag
         let anchor = NSEvent.mouseLocation
         work = Task { [weak self] in
             guard let self else { return }
-            if webPoint != nil { try? await Task.sleep(for: .milliseconds(180)) }
+            if isAutomaticDrag { try? await Task.sleep(for: .milliseconds(120)) }
             guard !Task.isCancelled else { return }
             guard AXIsProcessTrusted() else {
-                if triggerSpaces != nil { return }
+                if triggerSpaces != nil || isAutomaticDrag { return }
                 if input { NSSound.beep() }
                 else { self.show(at: anchor, message: "需要允许 QuickFind 使用辅助功能。", permission: true) }
                 return
@@ -133,7 +198,13 @@ final class QuickTranslationController {
             } else if input {
                 source = field?.text
             } else {
-                source = await self.reader.selection(pid: pid, webPoint: webPoint)
+                source = await self.reader.selection(
+                    pid: pid,
+                    startPoint: startPoint,
+                    endPoint: endPoint,
+                    isAutomaticDrag: isAutomaticDrag,
+                    allowClipboardFallback: true
+                )
             }
             guard !Task.isCancelled, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
             guard let text = source?.trimmingCharacters(in: .whitespacesAndNewlines), !text.isEmpty else {

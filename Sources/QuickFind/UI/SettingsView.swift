@@ -259,7 +259,7 @@ struct SettingsView: View {
         return Form {
             Section {
                 Toggle(isOn: $settings.webSelection) {
-                    translationLabel("网页划词翻译", detail: "选中文字自动弹出译文。关闭后仍可用快捷键翻译。")
+                    translationLabel("全局划词翻译", detail: "在任意网页或软件中拖选/双击文字后自动弹出译文。关闭后仍可用快捷键翻译。")
                 }
                 Toggle(isOn: $settings.repeatedSpaceTranslation) {
                     translationLabel("连按空格转英文", detail: "选词后连按 \(AppSettings.minimumSpaceTaps) 次或更多，停下后翻译一次。长按无效。")

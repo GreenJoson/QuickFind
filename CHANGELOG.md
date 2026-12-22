@@ -4,9 +4,9 @@
 
 ## 本次更新概览 / Release highlights
 
-从 v2.2.9 升级至 v2.2.21 的主要变化
+从 v2.2.9 升级至 v2.2.22 的主要变化
 
-- **新增**　支持自定义全局快捷键、网页划词浮窗、输入框中译英、优先免费翻译和最近截图管理。
+- **新增**　支持自定义全局快捷键、全局划词/双击翻译浮窗（支持所有网站与任意桌面软件）、输入框中译英、优先免费翻译和最近截图管理。
 - **改进**　划词翻译浮窗自动调整大小和位置。加快文件名搜索和结果排序。文件索引增量保存，重建时可继续搜索。区域截图先定格再框选。翻译设置的帮助文字移到对应选项下方。
 - **修复**　修复安装在 `/Applications/<子文件夹>/*.app`（如 Adobe Photoshop 2026）的 root 权限应用无法弹出管理员授权卸载的问题；修复英文文章夹杂少量汉字时被误判为中文并原样返回英文的问题；解决部分编辑器按一次快捷键只选中原文、空格触发漏判及临时目录旧路径残留等问题。
 - **升级提示**　原有连按空格开关状态会保留。触发次数由 3 次改为至少 4 次，快速多按只翻译一次。首次使用时可在「偏好设置 → 翻译」开启。
@@ -15,6 +15,13 @@
 This update adds custom hotkeys, an automatically sized translation popup for browser selections, in-place Chinese-to-English replacement, free-engine priority and screenshot history controls. Filename searches and sorting are faster. Index updates use incremental saves. The repeated-space setting is preserved on upgrade and requires four or more taps.
 
 ---
+
+## [v2.2.22] - 2026-12-22
+
+- **全局划词翻译（支持所有网页与任意桌面软件）**　移除原先仅限 11 个浏览器的白名单限制，升级为真正的**全局划词/双击翻译**——可在任意浏览器（Chrome、Safari、Arc、Edge、Firefox、Ego 等）的所有网站，以及任意桌面软件（T3 Code、VS Code、微信、Slack、Notion、PDF 预览、备忘录、邮件等）中拖选或双击文字直接弹出译文；
+  - **修复普通网页取词失败的问题**：不再因页面搜索框/地址栏持有焦点而中断划词，AX 父节点遍历深度从 32 层提升至 96 层，同时检查拖动终点/起点与焦点节点，并在无障碍接口不暴露选区的页面或 Electron/PDF/聊天软件中自动启用**无损临时剪贴板 `⌘C` 兜底**（读完即刻完整恢复原剪贴板内容，绝不污染且跳过密码框与文件复制）；
+  - **防误触保护**：自动排除窗口拖拽/缩放、滚动条、滑块、按钮、分隔条与 Finder 文件列表，避免正常操作时误弹翻译浮窗；设置页文案同步更新为「全局划词翻译」。
+- **Global selection translation**　Removed the hardcoded 11-browser whitelist so drag/double-click selection translation now works globally across all websites and macOS apps (browsers, Electron apps, PDF viewers, editors, and messaging apps). Increased AX ancestor walk depth from 32 to 96, removed the focused-input abort, checked both drag end and start points, and added a safe non-destructive temporary-clipboard `⌘C` fallback (restoring original pasteboard items immediately and skipping secure fields, file URLs, window moves/resizes, and UI chrome controls).
 
 ## [v2.2.21] - 2026-12-21
 
