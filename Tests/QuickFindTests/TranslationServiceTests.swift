@@ -85,4 +85,46 @@ final class TranslationServiceTests: XCTestCase {
         let deepSeekData = Data(#"{"choices":[{"message":{"content":"Apple\nn. 苹果"}}]}"#.utf8)
         XCTAssertEqual(TranslationService.parseOpenAIChatContent(deepSeekData), "Apple\nn. 苹果")
     }
+
+    func testGlobalSelectionTrackingAcceptsAllAppsAndRejectsSystemShellOrSelf() {
+        let myPID: pid_t = 4242
+        // Works globally across any browser and any desktop app (not limited to a small browser whitelist!)
+        XCTAssertTrue(QuickTranslationController.shouldTrackAutomaticSelection(bundleId: "com.google.Chrome", pid: 1001, selfPID: myPID))
+        XCTAssertTrue(QuickTranslationController.shouldTrackAutomaticSelection(bundleId: "com.microsoft.VSCode", pid: 1002, selfPID: myPID))
+        XCTAssertTrue(QuickTranslationController.shouldTrackAutomaticSelection(bundleId: "com.tencent.xinWeChat", pid: 1003, selfPID: myPID))
+        XCTAssertTrue(QuickTranslationController.shouldTrackAutomaticSelection(bundleId: "com.apple.Preview", pid: 1004, selfPID: myPID))
+        XCTAssertTrue(QuickTranslationController.shouldTrackAutomaticSelection(bundleId: "com.ego.browser", pid: 1005, selfPID: myPID))
+        XCTAssertTrue(QuickTranslationController.shouldTrackAutomaticSelection(bundleId: nil, pid: 1006, selfPID: myPID))
+
+        // Rejects QuickFind itself and macOS shell daemons
+        XCTAssertFalse(QuickTranslationController.shouldTrackAutomaticSelection(bundleId: "app.quickfind.macos", pid: myPID, selfPID: myPID))
+        XCTAssertFalse(QuickTranslationController.shouldTrackAutomaticSelection(bundleId: "com.apple.dock", pid: 2001, selfPID: myPID))
+        XCTAssertFalse(QuickTranslationController.shouldTrackAutomaticSelection(bundleId: "com.apple.controlcenter", pid: 2002, selfPID: myPID))
+        XCTAssertFalse(QuickTranslationController.shouldTrackAutomaticSelection(bundleId: "com.apple.Spotlight", pid: 2003, selfPID: myPID))
+    }
+
+    func testWindowDragAndRoleGuardsPreventFalseSelectionTriggers() {
+        let orig = CGRect(x: 100, y: 100, width: 800, height: 600)
+        XCTAssertFalse(QuickTranslationController.windowFrameChanged(orig, orig))
+        XCTAssertTrue(QuickTranslationController.windowFrameChanged(orig, CGRect(x: 120, y: 100, width: 800, height: 600)))
+        XCTAssertTrue(QuickTranslationController.windowFrameChanged(orig, CGRect(x: 100, y: 100, width: 850, height: 600)))
+
+        // Text / web content roles are eligible
+        XCTAssertTrue(ExternalText.isRoleEligibleForAutomaticSelection("AXStaticText"))
+        XCTAssertTrue(ExternalText.isRoleEligibleForAutomaticSelection("AXWebArea"))
+        XCTAssertTrue(ExternalText.isRoleEligibleForAutomaticSelection("AXTextArea"))
+        XCTAssertTrue(ExternalText.isRoleEligibleForAutomaticSelection("AXGroup"))
+
+        // Chrome controls must be excluded from automatic drag selection
+        XCTAssertFalse(ExternalText.isRoleEligibleForAutomaticSelection("AXScrollBar"))
+        XCTAssertFalse(ExternalText.isRoleEligibleForAutomaticSelection("AXSlider"))
+        XCTAssertFalse(ExternalText.isRoleEligibleForAutomaticSelection("AXButton"))
+        XCTAssertFalse(ExternalText.isRoleEligibleForAutomaticSelection("AXSplitter"))
+
+        // Clipboard fallback allowed in browsers/apps, disallowed in Finder & outline/table chrome
+        XCTAssertTrue(ExternalText.isRoleEligibleForClipboardFallback("AXGroup", bundleId: "com.google.Chrome"))
+        XCTAssertTrue(ExternalText.isRoleEligibleForClipboardFallback("AXStaticText", bundleId: "com.tencent.xinWeChat"))
+        XCTAssertFalse(ExternalText.isRoleEligibleForClipboardFallback("AXStaticText", bundleId: "com.apple.finder"))
+        XCTAssertFalse(ExternalText.isRoleEligibleForClipboardFallback("AXOutline", bundleId: "com.microsoft.VSCode"))
+    }
 }
