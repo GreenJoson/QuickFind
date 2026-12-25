@@ -489,6 +489,8 @@ public final class AppSettings: ObservableObject {
 
     static let spaceTapInterval: TimeInterval = 0.45
     static let minimumSpaceTaps = 4
+    /// 达到次数后等待连按结束的时间。比两次按键的最大间隔短，之后再补按的空格会并入同一轮重新触发。
+    static let spaceSettleDelay: TimeInterval = 0.2
     @Published var repeatedSpaceTranslation: Bool {
         didSet {
             defaults.set(repeatedSpaceTranslation, forKey: Keys.repeatedSpaceTranslation)
@@ -750,7 +752,7 @@ public final class AppSettings: ObservableObject {
         let initLegacyDeepSeekKey = defaults.string(forKey: Keys.deepseekApiKey) ?? ""
         let hasExplicitLegacyBaseURL = defaults.object(forKey: Keys.deepseekBaseURL) != nil
         let initDeepSeekBaseURL = defaults.string(forKey: Keys.deepseekBaseURL) ?? "https://api.deepseek.com"
-        let initDeepSeekModel = defaults.string(forKey: Keys.deepseekModel) ?? "deepseek-chat"
+        let initDeepSeekModel = defaults.string(forKey: Keys.deepseekModel) ?? AIProviderPreset.deepSeekDefaultModel
         let migrationResult = Self.loadOrMigrateAIProviders(
             defaults: defaults,
             legacyEnableDeepSeek: initEnableDeepSeek,
@@ -832,6 +834,10 @@ public final class AppSettings: ObservableObject {
             let savedById = Dictionary(uniqueKeysWithValues: saved.map { ($0.id, $0) })
             for preset in defaultsList {
                 var item = savedById[preset.id] ?? preset
+                if item.usesRetiredDeepSeekModel {
+                    item.model = AIProviderPreset.deepSeekDefaultModel
+                    anyJsonChanged = true
+                }
                 var persistCopy = item
                 let plain = item.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
                 if !plain.isEmpty {

@@ -77,12 +77,12 @@ final class QuickTranslationController {
         spaceCount += 1
         guard spaceCount >= AppSettings.minimumSpaceTaps else { return }
         // 等整串空格结束。继续按空格则重新计时，输入其他内容或点击则取消。
+        // 触发后不清零计数，稍慢补按的空格仍属于同一轮，会带着新的次数重新触发，而不是只取消翻译。
         pendingSpace = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(AppSettings.spaceTapInterval))
+            try? await Task.sleep(for: .seconds(AppSettings.spaceSettleDelay))
             guard !Task.isCancelled, NSWorkspace.shared.frontmostApplication?.processIdentifier == pid else { return }
             guard let self else { return }
             let count = self.spaceCount
-            self.spaceCount = 0
             self.pendingSpace = nil
             self.request(pid: pid, startPoint: nil, endPoint: nil, input: true, triggerSpaces: count, noSelection: {})
         }
@@ -176,6 +176,8 @@ final class QuickTranslationController {
         triggerSpaces: Int? = nil,
         noSelection: @escaping () -> Void
     ) {
+        pendingSpace?.cancel()
+        pendingSpace = nil
         dismiss()
         let isAutomaticDrag = (startPoint != nil || endPoint != nil)
         automatic = isAutomaticDrag
@@ -225,7 +227,8 @@ final class QuickTranslationController {
                 return
             }
             if input {
-                self.watchForInterruption()
+                // 触控板惯性滚动不影响输入框内容，不应中断输入翻译。写回前会再次核对原文和光标。
+                self.watchForInterruption(includingScroll: false)
             } else {
                 self.show(at: anchor, message: "正在翻译…")
             }
@@ -279,9 +282,11 @@ final class QuickTranslationController {
         watchForInterruption()
     }
 
-    private func watchForInterruption() {
+    private func watchForInterruption(includingScroll: Bool = true) {
         if dismissMonitor == nil {
-            dismissMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.leftMouseDown, .rightMouseDown, .keyDown, .scrollWheel]) { [weak self] _ in
+            var events: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .keyDown]
+            if includingScroll { events.insert(.scrollWheel) }
+            dismissMonitor = NSEvent.addGlobalMonitorForEvents(matching: events) { [weak self] _ in
                 self?.dismiss()
             }
             activationObserver = NSWorkspace.shared.notificationCenter.addObserver(
@@ -292,9 +297,8 @@ final class QuickTranslationController {
         }
     }
 
+    /// 不取消 pendingSpace：翻译途中补按空格时，它可能刚由同一次按键排入，由 trackSpace 自行管理。
     private func dismiss() {
-        pendingSpace?.cancel()
-        pendingSpace = nil
         work?.cancel()
         work = nil
         popup?.orderOut(nil)

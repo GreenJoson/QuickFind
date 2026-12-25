@@ -4,17 +4,28 @@
 
 ## 本次更新概览 / Release highlights
 
-从 v2.2.9 升级至 v2.2.22 的主要变化
+从 v2.2.9 升级至 v2.2.23 的主要变化
 
-- **新增**　支持自定义全局快捷键、全局划词/双击翻译浮窗（支持所有网站与任意桌面软件）、输入框中译英、优先免费翻译和最近截图管理。
+- **新增**　搜索结果可直接拖到其他应用、支持自定义全局快捷键、全局划词/双击翻译浮窗（支持所有网站与任意桌面软件）、输入框中译英、优先免费翻译和最近截图管理。
 - **改进**　划词翻译浮窗自动调整大小和位置。加快文件名搜索和结果排序。文件索引增量保存，重建时可继续搜索。区域截图先定格再框选。翻译设置的帮助文字移到对应选项下方。
 - **修复**　修复安装在 `/Applications/<子文件夹>/*.app`（如 Adobe Photoshop 2026）的 root 权限应用无法弹出管理员授权卸载的问题；修复英文文章夹杂少量汉字时被误判为中文并原样返回英文的问题；解决部分编辑器按一次快捷键只选中原文、空格触发漏判及临时目录旧路径残留等问题。
 - **升级提示**　原有连按空格开关状态会保留。触发次数由 3 次改为至少 4 次，快速多按只翻译一次。首次使用时可在「偏好设置 → 翻译」开启。
 - **已知限制**　文件变更通知受 macOS 调度影响，系统繁忙时新文件可能延迟数秒出现在结果中。
 
-This update adds custom hotkeys, an automatically sized translation popup for browser selections, in-place Chinese-to-English replacement, free-engine priority and screenshot history controls. Filename searches and sorting are faster. Index updates use incremental saves. The repeated-space setting is preserved on upgrade and requires four or more taps.
+This update adds dragging search results into other apps, custom hotkeys, an automatically sized translation popup for browser selections, in-place Chinese-to-English replacement, free-engine priority and screenshot history controls. Filename searches and sorting are faster. Index updates use incremental saves. The repeated-space setting is preserved on upgrade and requires four or more taps.
 
 ---
+
+## [v2.2.23] - 2026-12-26
+
+- **搜索结果可直接拖出**　按住搜索结果或「最近打开」中的任意一行，即可把文件拖到聊天软件、邮件、浏览器上传框或 Finder。只复制不移动，原文件始终留在原位；拖拽途中用 `⌘ + Tab` 切换到其他软件也不会中断。文件已被删除时不启动拖拽并给出提示。
+- **点选不再跳动**　鼠标单击结果时立即选中，列表不再自动滚动居中（键盘上下键仍会滚动到可见位置）。
+- **连按空格转英文更可靠、更快**　修复拼音输入法用第一下空格上屏候选词后，按满 4 下仍没有反应的问题。连按结束后的等待从 0.45 秒缩短到 0.2 秒，稍慢补按的空格会并入同一轮。触控板惯性滚动不再中断输入翻译。
+- **DeepSeek 更新到 `deepseek-flash`**　官方直连接口的旧模型名 `deepseek-chat` / `deepseek-reasoner` 自动换成最新名称，并关闭默认开启的思考模式以加快返回。关闭「免费翻译优先」后，输入翻译和划词翻译会真正优先使用已填 Key 的 AI，失败或超过 3 秒时改用免费译文。
+- **Drag results out**　Drag any search result or recent item into chat apps, mail, browser upload areas or Finder. Files are copied, never moved, and the drag survives switching apps with `⌘ + Tab`. Missing files show a notice instead of starting a drag.
+- **More reliable repeated-space translation**　Fixed missed triggers when a Chinese input method uses the first Space to commit a candidate. The wait after the last tap drops from 0.45s to 0.2s, slower extra taps join the same run, and trackpad momentum no longer cancels the translation.
+- **DeepSeek now uses `deepseek-flash`**　Retired names on the official endpoint are updated automatically and thinking mode is turned off for faster replies. Turning off "free engines first" now makes input and selection translation prefer your configured AI, falling back to free results on failure or after 3 seconds.
+- **Steadier clicks**　Clicking a result selects it immediately without re-centering the list. Arrow-key navigation still scrolls.
 
 ## [v2.2.22] - 2026-12-22
 

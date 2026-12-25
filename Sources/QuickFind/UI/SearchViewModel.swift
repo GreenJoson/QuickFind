@@ -387,6 +387,15 @@ public final class SearchViewModel: ObservableObject {
         onRequestDismiss?()
     }
 
+    /// 供结果行拖出使用。索引可能滞后于磁盘，拖拽前确认文件仍在，避免目标应用收到无效路径。
+    func draggableURL(for entry: FileEntry) -> URL? {
+        guard FileManager.default.fileExists(atPath: entry.path) else {
+            showToast("文件已不存在：\(entry.name)")
+            return nil
+        }
+        return URL(fileURLWithPath: entry.path)
+    }
+
     public func revealSelectedInFinder() {
         guard !isEffectivelyTranslating, let entry = selectedEntry else { return }
         revealInFinder(entry)

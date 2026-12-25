@@ -281,7 +281,7 @@ struct SettingsView: View {
 
             Section {
                 Toggle(isOn: $settings.aiFallbackOnly) {
-                    translationLabel("免费翻译优先", detail: "免费引擎和本地模型都无结果时，依次调用付费 API，成功即停。")
+                    translationLabel("免费翻译优先", detail: "开启：先用 Google 等免费引擎，最快。关闭：输入翻译和划词翻译优先用下方已填 Key 的 AI，失败时改用免费译文。")
                 }
             }
 

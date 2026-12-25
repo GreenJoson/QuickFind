@@ -31,6 +31,7 @@ In **Preferences → General → Global Hotkeys**, choose a preset or record a s
 
 ### 1. Instant "Everything-Style" File Search
 - QuickFind checks the index every six hours by default and respects existing custom intervals. Searches keep using the last complete index during a rebuild. The initial scan exposes results in batches.
+- Drag any result into chat apps, mail, browser upload areas or Finder. Files are copied and the original stays in place.
 - FSEvents updates the index between scans. QuickFind saves a binary snapshot and a separate atomic delta for small changes. On launch it restores a matching pair and replays missed events. Automatic searches pause while the search window is hidden.
 - New files can take several seconds to appear if macOS delays file events under load. Paste the full path to open a file before the index catches up.
 - **Rich Query Syntax**:

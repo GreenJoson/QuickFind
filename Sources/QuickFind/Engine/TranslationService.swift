@@ -59,6 +59,9 @@ public enum TranslationEngineKind: String, CaseIterable, Identifiable, Sendable 
 }
 
 public struct AIProviderPreset: Identifiable, Hashable, Codable, Sendable {
+    static let deepSeekHost = "api.deepseek.com"
+    static let deepSeekDefaultModel = "deepseek-flash"
+
     public let id: String
     public let name: String
     public let shortName: String
@@ -87,8 +90,8 @@ public struct AIProviderPreset: Identifiable, Hashable, Codable, Sendable {
             shortName: "DeepSeek",
             tagline: "国产高性价比旗舰，中英互译极自然",
             defaultBaseURL: "https://api.deepseek.com",
-            defaultModel: "deepseek-chat",
-            recommendedModels: ["deepseek-chat", "deepseek-reasoner"],
+            defaultModel: deepSeekDefaultModel,
+            recommendedModels: [deepSeekDefaultModel, "deepseek-v4-pro"],
             requiresApiKey: true,
             badgeColorName: "indigo"
         ),
@@ -198,7 +201,7 @@ public struct AIProviderPreset: Identifiable, Hashable, Codable, Sendable {
             tagline: "任意 OneAPI / NewAPI / 自建中转站与私有模型",
             defaultBaseURL: "https://api.openai.com/v1",
             defaultModel: "gpt-4o-mini",
-            recommendedModels: ["gpt-4o-mini", "deepseek-chat", "qwen-turbo"],
+            recommendedModels: ["gpt-4o-mini", deepSeekDefaultModel, "qwen-turbo"],
             requiresApiKey: true,
             badgeColorName: "indigo"
         )
@@ -238,6 +241,12 @@ public struct AIProviderProfile: Identifiable, Hashable, Codable, Sendable {
 
     public var isConfigured: Bool {
         !requiresApiKey || !apiKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    /// 官方直连接口且仍在用已公告停用的旧模型名。中转站可能自定义同名模型，不改动。
+    var usesRetiredDeepSeekModel: Bool {
+        id == "deepseek" && ["deepseek-chat", "deepseek-reasoner"].contains(model)
+            && URL(string: baseURL)?.host?.lowercased() == AIProviderPreset.deepSeekHost
     }
 
     public static func defaultProfiles() -> [AIProviderProfile] {
@@ -338,6 +347,9 @@ public struct TranslationConfig: Sendable {
 
 public final class TranslationService: @unchecked Sendable {
     public static let shared = TranslationService()
+
+    /// 用户选择 AI 优先时，已有免费译文后最多为 AI 等待的时间。
+    private static let aiPreferenceWindow: Duration = .seconds(3)
 
     private let session: URLSession
 
@@ -466,11 +478,19 @@ public final class TranslationService: @unchecked Sendable {
             ))
         }
 
+        // 快速翻译只取一条结果，免费引擎总是更快。用户关闭「免费翻译优先」即表示要用 AI，此时先等 AI，免费译文留作兜底。
+        var pendingAI = providers.filter(\.isConfigured).count
+        let prefersAI = purpose != .comparison && !config.aiFallbackOnly
+            && providers.contains { $0.requiresApiKey && $0.isConfigured }
+        let aiDeadline = ContinuousClock.now + Self.aiPreferenceWindow
+
         // 免费引擎与本地模型并发，逐条显示结果。等所有候选结束再决定是否调用付费接口。
         let firstResult = await withTaskGroup(of: TranslationResult?.self, returning: TranslationResult?.self) { group in
             for provider in providers where !config.aiFallbackOnly || !provider.requiresApiKey {
                 group.addTask {
-                    await self.translateWithOpenAICompatible(text: cleanText, target: resolved.target, provider: provider)
+                    await self.translateWithOpenAICompatible(
+                        text: cleanText, target: resolved.target, provider: provider, allowsNotes: purpose != .input
+                    )
                 }
             }
             if config.enableGoogle {
@@ -494,18 +514,37 @@ public final class TranslationService: @unchecked Sendable {
                     self.lookupWithSystemDictionary(text: cleanText, target: resolved.target)
                 }
             }
-            var first: TranslationResult?
-            for await result in group {
-                guard !Task.isCancelled, let result else { continue }
-                if result.hasUsableText {
-                    if first == nil { first = result }
-                    // 快速翻译优先使用整句译文；词典释义可兜底，但不能写回输入框。
-                    if purpose != .comparison && result.engine != .systemDict && result.engine != .youdao {
-                        group.cancelAll()
-                        return result
-                    }
+            if prefersAI {
+                group.addTask {
+                    try? await Task.sleep(until: aiDeadline)
+                    return nil
                 }
-                onResult(result)
+            }
+            var first: TranslationResult?
+            var sentence: TranslationResult?
+            for await result in group {
+                guard !Task.isCancelled else { continue }
+                if let result {
+                    let isAI = result.engine == .deepseek
+                    if isAI && !result.needsApiKey { pendingAI -= 1 }
+                    if result.hasUsableText {
+                        if first == nil { first = result }
+                        // 快速翻译优先使用整句译文；词典释义可兜底，但不能写回输入框。
+                        if purpose != .comparison && result.engine != .systemDict && result.engine != .youdao {
+                            if isAI || !prefersAI {
+                                group.cancelAll()
+                                return result
+                            }
+                            if sentence == nil { sentence = result }
+                        }
+                    }
+                    onResult(result)
+                }
+                // AI 全部失败或超过等待窗口，直接采用已到手的免费译文。
+                if let sentence, pendingAI <= 0 || ContinuousClock.now >= aiDeadline {
+                    group.cancelAll()
+                    return sentence
+                }
             }
             return first
         }
@@ -513,7 +552,9 @@ public final class TranslationService: @unchecked Sendable {
         guard config.aiFallbackOnly, firstResult == nil else { return firstResult }
         for provider in providers where provider.requiresApiKey {
             guard !Task.isCancelled else { return nil }
-            let result = await translateWithOpenAICompatible(text: cleanText, target: resolved.target, provider: provider)
+            let result = await translateWithOpenAICompatible(
+                text: cleanText, target: resolved.target, provider: provider, allowsNotes: purpose != .input
+            )
             guard !Task.isCancelled else { return nil }
             onResult(result)
             if result.hasUsableText { return result }
@@ -526,7 +567,8 @@ public final class TranslationService: @unchecked Sendable {
     private func translateWithOpenAICompatible(
         text: String,
         target: TranslationTargetLanguage,
-        provider: AIProviderProfile
+        provider: AIProviderProfile,
+        allowsNotes: Bool
     ) async -> TranslationResult {
         let start = CFAbsoluteTimeGetCurrent()
         let key = provider.apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -604,7 +646,7 @@ public final class TranslationService: @unchecked Sendable {
             request.setValue("QuickFind", forHTTPHeaderField: "X-Title")
         }
 
-        let isShortTerm = !text.contains("\n") && text.split(separator: " ").count <= 3 && text.count <= 36
+        let isShortTerm = allowsNotes && !text.contains("\n") && text.split(separator: " ").count <= 3 && text.count <= 36
         let systemPrompt: String
         if isShortTerm {
             systemPrompt = """
@@ -623,8 +665,8 @@ public final class TranslationService: @unchecked Sendable {
             """
         }
 
-        let body: [String: Any] = [
-            "model": provider.model.isEmpty ? "deepseek-chat" : provider.model,
+        var body: [String: Any] = [
+            "model": provider.model.isEmpty ? AIProviderPreset.deepSeekDefaultModel : provider.model,
             "temperature": 0.2,
             "max_tokens": 4096,
             "messages": [
@@ -632,6 +674,11 @@ public final class TranslationService: @unchecked Sendable {
                 ["role": "user", "content": text]
             ]
         ]
+
+        // DeepSeek 新模型默认开启思考，翻译不需要，关闭后才能快速返回。其他厂商不认识该字段，不发送。
+        if host == AIProviderPreset.deepSeekHost {
+            body["thinking"] = ["type": "disabled"]
+        }
 
         do {
             request.httpBody = try JSONSerialization.data(withJSONObject: body)

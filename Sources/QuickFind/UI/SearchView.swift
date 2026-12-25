@@ -23,6 +23,7 @@ struct SearchView: View {
     @ObservedObject var viewModel: SearchViewModel
     @Binding var focusToken: Int
     @State private var measuredInputHeight: CGFloat = 36
+    @State private var isSelectingByMouse = false
 
     private var effectiveInputHeight: CGFloat {
         if viewModel.isEffectivelyTranslating {
@@ -407,6 +408,13 @@ struct SearchView: View {
         .padding(.horizontal, 28)
     }
 
+    /// 鼠标点选的行本来就可见；若仍滚动居中，行会从指针下移走，导致双击和拖拽落到别的文件上。
+    private func selectByMouse(_ index: Int) {
+        guard index != viewModel.selectedIndex else { return }
+        isSelectingByMouse = true
+        viewModel.selectedIndex = index
+    }
+
     private func resultsList(_ list: [SearchMatch]) -> some View {
         ScrollViewReader { proxy in
             ScrollView {
@@ -418,14 +426,14 @@ struct SearchView: View {
                             isSelected: idx == viewModel.selectedIndex
                         )
                         .id(item.id)
-                        .contentShape(Rectangle())
-                        .onTapGesture(count: 2) {
-                            viewModel.selectedIndex = idx
-                            viewModel.open(item.entry)
-                        }
-                        .onTapGesture(count: 1) {
-                            viewModel.selectedIndex = idx
-                        }
+                        .overlay(
+                            FileRowMouseLayer(
+                                icon: FileIconCache.shared.icon(for: item.entry),
+                                onSelect: { selectByMouse(idx) },
+                                onOpen: { viewModel.open(item.entry) },
+                                fileURL: { viewModel.draggableURL(for: item.entry) }
+                            )
+                        )
                         .contextMenu {
                             Button("打开") { viewModel.open(item.entry) }
                             if ImageViewerService.isSupportedImageURL(URL(fileURLWithPath: item.entry.path)) {
@@ -451,6 +459,10 @@ struct SearchView: View {
                 .padding(.horizontal, 6)
             }
             .onChange(of: viewModel.selectedIndex) { _, newIdx in
+                if isSelectingByMouse {
+                    isSelectingByMouse = false
+                    return
+                }
                 guard newIdx >= 0, newIdx < list.count else { return }
                 withAnimation(.easeOut(duration: 0.08)) {
                     proxy.scrollTo(list[newIdx].id, anchor: .center)

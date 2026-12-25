@@ -20,8 +20,9 @@ actor ExternalText {
                 start -= 1
             }
             let span = NSRange(location: start, length: range.location - start)
+            // 拼音等输入法会用第一下空格上屏候选词，这一下计入了按键次数却不会写进输入框，允许少一个。
             // 系统可能把双空格变成句号。保留标点参与翻译，避免误删用户原有的句号。
-            if span.length < count {
+            if span.length < count - 1 {
                 guard span.length > 0, start > 0,
                       [0x2E, 0x3002, 0xFF0E].contains(raw.character(at: start - 1)) else { return nil }
             }
